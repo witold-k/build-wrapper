@@ -363,3 +363,9 @@ build-wrapper -r . --json
 ```
 
 Recursive mode discovers buildable directories (including the root) before execution, using the normal detection precedence. Projects run sequentially in sorted path order with their own default target directories. Directory symlinks and subdirectories named `.git`, `.lake`, `target`, `build`, and `node_modules` are skipped. Failed projects do not prevent subsequent builds. Exit codes: 0 all successful, 1 any failed, 2 discovery/configuration error (including no projects). JSON mode emits a single aggregate object. Recursive mode supports setup options and JSON, but not single-project overrides or configure-only mode.
+
+## Isolated build directories
+
+Use `build-wrapper -i` or `build-wrapper --isolated` to select an external build directory. For a source project at `$HOME/A/B/C/myproject`, the target is `$HOME/.products/A/B/C/myproject`.
+
+An existing isolated directory is automatically selected on subsequent runs without the switch. An explicit `--target` overrides automatic selection; combining it or `--commands` with `--isolated` is an error. Cargo creates its target during build, while CMake and Meson create it during setup (including `--configure -i`). Sources outside HOME cannot explicitly request isolation. Recursive mode applies the same rules per project and skips .products directories. Cargo, CMake and Meson support isolation; other profiles reject explicit isolation because their outputs cannot reliably be redirected.

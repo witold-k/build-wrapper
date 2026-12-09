@@ -29,6 +29,11 @@ OPTIONS:
         Override automatic build-system detection.
         Supported: cargo, cmake, just, lake, lean, make, maven, meson.
 
+    -i, --isolated
+        Use $HOME/.products/<project path relative to HOME>.
+        Existing isolated directories are selected automatically.
+        Supported for Cargo, CMake and Meson.
+
     --target DIR
         Override the build target directory.
         Defaults to the selected build system's conventional directory.
@@ -55,9 +60,9 @@ OPTIONS:
         Recursive mode emits one aggregate report.
 
 RECURSIVE MODE:
-    Supports --setup, --no-setup and --json.
+    Supports --isolated, --setup, --no-setup and --json.
     Single-project overrides and --configure are not supported.
-    Skips .git, .lake, target, build, node_modules and directory symlinks.
+    Skips .products, .git, .lake, target, build, node_modules and directory symlinks.
 
 EXAMPLES:
     build-wrapper
@@ -90,6 +95,7 @@ fn run() -> Result<bool, String> {
     let mut configure_only = false;
     let mut json = false;
     let mut recursive = None;
+    let mut isolated = false;
     let mut project_explicit = false;
     let mut args = env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
@@ -108,6 +114,7 @@ fn run() -> Result<bool, String> {
                     PathBuf::from(".")
                 });
             }
+            "-i" | "--isolated" => isolated = true,
             "--system" => system_name = Some(take_value(&mut args, &arg)?),
             "--target" => target = Some(PathBuf::from(take_value(&mut args, &arg)?)),
             "--commands" => command_file = Some(PathBuf::from(take_value(&mut args, &arg)?)),
@@ -132,13 +139,16 @@ fn run() -> Result<bool, String> {
             _ => return Err(format!("unknown argument: {arg}\n{}", usage())),
         }
     }
+    if isolated && (target.is_some() || command_file.is_some()) {
+        return Err("--isolated conflicts with --target and --commands".to_owned());
+    }
     if let Some(root) = recursive {
         if project_explicit || system_name.is_some() || target.is_some()
             || command_file.is_some() || configure_only || !config_args.is_empty()
         {
-            return Err("--recursive supports automatic detection, --setup and --json only".to_owned());
+            return Err("--recursive supports automatic detection, --isolated, --setup and --json only".to_owned());
         }
-        return run_recursive(&root, setup_mode, json);
+        return run_recursive(&root, setup_mode, json, isolated);
     }
     project = project.canonicalize()
         .map_err(|e| format!("invalid project directory {}: {e}", project.display()))?;
@@ -161,7 +171,7 @@ fn run() -> Result<bool, String> {
             None => BuildSystem::detect(&project)
                 .ok_or("cannot detect build system; use --system or --commands")?,
         };
-        let target = target.unwrap_or_else(|| system.default_target_dir(&project));
+        let target = select_target(&project, system, target, isolated)?;
         setup_marker = system.setup_marker(&project, &target);
         if setup_marker.is_none() && !config_args.is_empty() {
             return Err("--configure-arg is only supported for CMake and Meson".to_owned());
@@ -221,6 +231,34 @@ fn print_report(report: &build_wrapper::result::RunReport) {
     }
 }
 
+fn select_target(project: &Path, system: BuildSystem, explicit: Option<PathBuf>, isolated: bool) -> Result<PathBuf, String> {
+    if let Some(target) = explicit {
+        return Ok(target);
+    }
+    let supported = matches!(system, BuildSystem::Cargo | BuildSystem::Cmake | BuildSystem::Meson);
+    if !supported && isolated {
+        return Err(format!("isolated build directory is not supported for {system:?}"));
+    }
+    let candidate = env::var_os("HOME")
+        .and_then(|home| PathBuf::from(home).canonicalize().ok())
+        .and_then(|home| {
+            let relative = project.strip_prefix(&home).ok()?;
+            if relative.as_os_str().is_empty() || relative.starts_with(".products") {
+                return None;
+            }
+            Some(home.join(".products").join(relative))
+        });
+    if let Some(path) = candidate {
+        if supported && (isolated || path.is_dir()) {
+            return Ok(path);
+        }
+    }
+    if isolated {
+        return Err("isolated builds require a source directory below HOME, outside .products".to_owned());
+    }
+    Ok(system.default_target_dir(project))
+}
+
 fn discover(root: &Path) -> Result<Vec<(PathBuf, BuildSystem)>, String> {
     let root = root.canonicalize()
         .map_err(|e| format!("invalid recursive directory {}: {e}", root.display()))?;
@@ -239,7 +277,7 @@ fn discover(root: &Path) -> Result<Vec<(PathBuf, BuildSystem)>, String> {
                 continue;
             }
             let name = entry.file_name();
-            if matches!(name.to_str(), Some(".git" | ".lake" | "target" | "build" | "node_modules")) {
+            if matches!(name.to_str(), Some(".products" | ".git" | ".lake" | "target" | "build" | "node_modules")) {
                 continue;
             }
             pending.push(entry.path());
@@ -249,7 +287,7 @@ fn discover(root: &Path) -> Result<Vec<(PathBuf, BuildSystem)>, String> {
     Ok(projects)
 }
 
-fn run_recursive(root: &Path, setup_mode: SetupMode, json: bool) -> Result<bool, String> {
+fn run_recursive(root: &Path, setup_mode: SetupMode, json: bool, isolated: bool) -> Result<bool, String> {
     let projects = discover(root)?;
     if projects.is_empty() {
         return Err(format!("no buildable projects found in {}", root.display()));
@@ -261,7 +299,18 @@ fn run_recursive(root: &Path, setup_mode: SetupMode, json: bool) -> Result<bool,
         if !json {
             println!("## [recursive {}/{}] {} ({:?})", index + 1, total, project.display(), system);
         }
-        let target = system.default_target_dir(&project);
+        let target = match select_target(&project, system, None, isolated) {
+            Ok(target) => target,
+            Err(err) => {
+                failed += 1;
+                if json {
+                    reports.push(serde_json::json!({"project": project, "system": system, "success": false, "error": err}));
+                } else {
+                    eprintln!("{}: {err}", project.display());
+                }
+                continue;
+            }
+        };
         let mut runner = BltRunner::new(&project, system.commands(&project, &target));
         runner.setup_mode = setup_mode;
         runner.setup_marker = system.setup_marker(&project, &target);
@@ -303,5 +352,41 @@ fn main() {
             eprintln!("{err}");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod isolated_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_target_takes_precedence() {
+        let target = PathBuf::from("custom");
+        assert_eq!(select_target(Path::new("/"), BuildSystem::Cargo, Some(target.clone()), false).unwrap(), target);
+    }
+
+    #[test]
+    fn unsupported_isolation_is_rejected() {
+        assert!(select_target(Path::new("/"), BuildSystem::Make, None, true).is_err());
+    }
+
+    #[test]
+    fn outside_home_uses_default_or_rejects_isolation() {
+        assert_eq!(select_target(Path::new("/"), BuildSystem::Cargo, None, false).unwrap(), PathBuf::from("target"));
+        assert!(select_target(Path::new("/"), BuildSystem::Cargo, None, true).is_err());
+    }
+
+    #[test]
+    fn isolated_path_is_mirrored_and_reused() {
+        let Some(home) = env::var_os("HOME").and_then(|h| PathBuf::from(h).canonicalize().ok()) else { return; };
+        let relative = PathBuf::from(format!("build-wrapper-isolation-test-{}", std::process::id())).join("nested/project");
+        let project = home.join(&relative);
+        let product = home.join(".products").join(&relative);
+        assert_eq!(select_target(&project, BuildSystem::Cargo, None, true).unwrap(), product);
+        assert_eq!(select_target(&project, BuildSystem::Cargo, None, false).unwrap(), PathBuf::from("target"));
+        fs::create_dir_all(&product).unwrap();
+        let actual = select_target(&project, BuildSystem::Cargo, None, false);
+        fs::remove_dir_all(home.join(".products").join(relative.components().next().unwrap().as_os_str())).unwrap();
+        assert_eq!(actual.unwrap(), product);
     }
 }
