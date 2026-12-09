@@ -353,3 +353,13 @@ end-to-end suite is not a substitute for the smaller, dependency-free tests in
 ## License
 
 Apache-2.0. Copyright © 2026 Witold Kaminski.
+
+## Recursive builds
+
+```sh
+build-wrapper -r
+build-wrapper --recursive /path/to/projects
+build-wrapper -r . --json
+```
+
+Recursive mode discovers buildable directories (including the root) before execution, using the normal detection precedence. Projects run sequentially in sorted path order with their own default target directories. Directory symlinks and subdirectories named `.git`, `.lake`, `target`, `build`, and `node_modules` are skipped. Failed projects do not prevent subsequent builds. Exit codes: 0 all successful, 1 any failed, 2 discovery/configuration error (including no projects). JSON mode emits a single aggregate object. Recursive mode supports setup options and JSON, but not single-project overrides or configure-only mode.
