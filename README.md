@@ -6,7 +6,7 @@ A deterministic **configure → build → lint → test** framework for Rust pro
 
 ## Features
 
-- Detects **Cargo, CMake, Meson, Maven, Just, Make and Lean 4 (Lake)** projects.
+- Detects **BitBake, Cargo, Conan 2, CMake, Meson, Maven, Just, Make and Lean 4 (Lake)** projects.
 - Runs optional setup/configuration, required build, optional lint and optional tests.
 - Stops at the first failed stage; records skipped and unexecuted stages.
 - Supports **automatic**, **forced** and **disabled** configuration.
@@ -62,6 +62,8 @@ A failure stops subsequent stages. Missing optional commands are reported as `sk
 
 | System | Detection file | Configure/setup | Build | Lint | Test |
 | --- | --- | --- | --- | --- | --- |
+| BitBake | `conf/local.conf` and `conf/bblayers.conf` | Pre-initialized environment | `bitbake <recipe>` | — | Optional explicit task |
+| Conan 2 | `conanfile.py` or `conanfile.txt` | `conan install` | `conan build` (Python recipe only) | — | — |
 | Cargo | `Cargo.toml` | — | `cargo build` | `cargo clippy` | `cargo test` |
 | CMake | `CMakeLists.txt` | `cmake -S … -B … -G Ninja` | `cmake --build` | — | `ctest` |
 | Meson | `meson.build` | `meson setup` | `meson compile` | — | `meson test` |
@@ -70,9 +72,66 @@ A failure stops subsequent stages. Missing optional commands are reported as `sk
 | Just | `Justfile` | — | `just build` | — | — |
 | Make | `Makefile` | — | `make` | — | — |
 
-When multiple project files exist, detection prefers **Cargo → Lake → Meson → CMake → Maven → Just → Make**. Use `--system` to override this order.
+When multiple project files exist, detection prefers **BitBake → Cargo → Lake → Conan → Meson → CMake → Maven → Just → Make**. Use `--system` to override this order.
 
-The default output directory is `build` for CMake, Meson and Make, and `target` for Cargo, Just and Maven; Lean uses `.lake/build`. Override it with `--target DIR`. Relative target paths are resolved under the project directory.
+The default output directory is `build` for Conan, CMake, Meson and Make, and `target` for Cargo, Just and Maven; Lean uses `.lake/build`. Override it with `--target DIR`. Relative target paths are resolved under the project directory. BitBake uses its initialized build directory instead.
+
+## Conan 2 projects
+
+For a Python recipe implementing a build method, the default stages are
+`conan install . --output-folder <target> --build=missing` followed by
+`conan build . --output-folder <target> --build=missing`. Conan itself may
+resolve dependencies again during build. The caller must install Conan 2 and
+provide a usable Conan profile (e.g. run `conan profile detect` explicitly).
+
+```sh
+build-wrapper --system conan --target build
+build-wrapper --system conan --configure-arg -pr:h --configure-arg cross \
+  --configure-arg -pr:b --configure-arg default
+build-wrapper --system conan --configure -- -s build_type=Debug
+```
+
+During a normal build, pass only arguments supported by both Conan install and
+build, such as profiles, settings, options, or lockfile references; the wrapper
+passes them to both commands to keep dependency resolution consistent. Setup
+runs in auto mode each time (no universal configuration marker exists).
+`--no-setup` skips the separate installation stage, but Conan's build command
+can still install dependencies. No generic lint/test commands are assumed.
+
+A text-only recipe specifies dependencies rather than how to compile the
+project. Use `--configure` to install dependencies, or `--commands` to specify
+an explicit installation and native build workflow. A normal built-in build
+of a text-only recipe is rejected rather than reporting compilation success.
+Conan recipe layouts may choose locations below or outside the output folder;
+the wrapper does not promise complete build/cache isolation or change
+`CONAN_HOME`. Existing lockfiles are left to Conan.
+
+## BitBake / Yocto projects
+
+First initialize the Yocto environment using the project's setup instructions,
+then run the wrapper in that initialized build directory:
+
+```sh
+source /path/to/poky/oe-init-build-env /path/to/build
+build-wrapper --system bitbake --recipe core-image-minimal
+build-wrapper --recipe my-recipe --test-task check --json
+build-wrapper --recipe recipe-one --recipe recipe-two
+```
+
+The wrapper recognizes a directory containing both `conf/local.conf` and
+`conf/bblayers.conf`. It inherits the caller's environment; it does not source
+shell scripts or create Yocto configuration. `--project` may select another
+already-initialized build directory provided the caller's environment matches
+that directory. At least one recipe/image is mandatory. An optional
+`--test-task` invokes `bitbake -c TASK RECIPE...` after a successful build;
+choose a task that the recipes actually provide (e.g. inspect
+`bitbake -c listtasks RECIPE`). Setup and lint are skipped, and tests are
+skipped unless explicitly requested. BitBake owns task caching and output
+locations; `--target`, `--isolated` and configure-only mode are not supported
+by this profile. Use `--commands` for custom BitBake options and workflows.
+
+Recursive discovery skips initialized BitBake build trees and source trees
+containing `oe-init-build-env`; it cannot infer a recipe/image.
 
 ## Lean 4 projects
 
@@ -93,6 +152,7 @@ The CLI defaults to `--setup auto`:
 
 - **CMake:** configure when `<build-dir>/CMakeCache.txt` does not exist.
 - **Meson:** configure when `<build-dir>/meson-private/coredata.dat` does not exist.
+- **Conan:** install dependencies on each run unless setup is disabled.
 - **Other systems:** no built-in setup command is defined.
 
 ```sh
@@ -158,14 +218,16 @@ The `--` separates wrapper options from the underlying build-system arguments. `
 build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
               [--commands FILE.json] [--setup auto|always|never]
               [--configure-arg ARG] [--configure -- ARGS...]
-              [--no-setup] [--json]
+              [--no-setup] [--recipe RECIPE] [--test-task TASK] [--json]
 ```
 
 | Option | Description |
 | --- | --- |
 | `--project DIR` | Project root; defaults to `.` |
-| `--system SYSTEM` | Select `cargo`, `cmake`, `meson`, `maven`, `just`, `make`, `lake` or `lean` |
+| `--system SYSTEM` | Select `bitbake`, `cargo`, `conan`, `cmake`, `meson`, `maven`, `just`, `make`, `lake` or `lean` |
 | `--target DIR` | Override the build/output directory |
+| `--recipe RECIPE` | BitBake recipe or image (repeatable) |
+| `--test-task TASK` | Optional BitBake test task |
 | `--setup MODE` | `auto` (CLI default), `always` or `never` |
 | `--no-setup` | Alias for `--setup never` |
 | `--configure-arg ARG` | Append one setup argument; repeat as needed |
@@ -257,6 +319,19 @@ let commands = BuildSystem::Cmake.commands_with_config_args(
 );
 ```
 
+BitBake requires a configured command profile and explicit targets:
+
+```rust
+use build_wrapper::{BuildConfig, BuildSystem};
+let mut config = BuildConfig::new("/path/to/initialized/build", ".");
+config.build_targets.push("core-image-minimal".into());
+let commands = BuildSystem::Bitbake.commands_with_config(&config)?;
+```
+
+Use the same project directory for the runner. The legacy `commands()` method
+returns no build command for BitBake because no default target is safe.
+For Conan, `commands()` returns no build command if there is no Python recipe.
+
 Important API details:
 
 - `BltRunner::new` defaults to **`SetupMode::Always`**, preserving compatibility with existing library callers. Set `setup_mode` and `setup_marker` for auto configuration.
@@ -301,11 +376,11 @@ cargo test --all-targets
 cargo clippy --all-targets -- -D warnings
 ```
 
-**Validation status:** The implementation has not yet been compiled or tested in this assistant environment. Run the commands above before relying on it in production.
+**Validation status:** Run the commands above before relying on the wrapper in production. End-to-end tests require the respective external toolchains.
 
 ### End-to-end build-system tests
 
-Five Rust integration test files under `tests/`, one per build system, are modeled on
+Rust integration test files under `tests/`, one per build system, are modeled on
 the standalone project scenarios in `aiagents/runtests`. They use version-controlled source projects under `tests/fixtures/`, copy them into Cargo's resolved target directory for execution, and run real build tools through `BltRunner` to verify
 successful builds and diagnostics from deliberately broken source files.
 
@@ -315,6 +390,8 @@ successful builds and diagnostics from deliberately broken source files.
 | C++ / Meson | `meson`, `ninja`, `c++` |
 | Java / Maven | `mvn`, `java`, `javac` |
 | Lean 4 / Lake | `lake`, `lean` |
+| BitBake (standalone) | `bitbake` |
+| Conan 2 / CMake | `conan`, `cmake`, `c++` |
 | Rust / Cargo | `cargo`, `rustc`, `cargo clippy` |
 
 Run all integration tests or select one build system:
@@ -326,9 +403,12 @@ cargo test --test meson_e2e -- --nocapture
 cargo test --test maven_e2e -- --nocapture
 cargo test --test lake_e2e -- --nocapture
 cargo test --test cargo_e2e -- --nocapture
+cargo test --test conan_e2e -- --nocapture
+cargo test --test new_profiles -- --nocapture
+cargo test --test bitbake_e2e -- --nocapture
 ```
 
-Shared fixture helpers are in `tests/common/mod.rs`. Source fixtures (including intentionally broken variants in `broken/` subdirectories) are committed under `tests/fixtures/{cargo,cmake,meson,maven,lake}/`; tests do not generate source code. Only working copies and build artifacts are placed under `<cargo target_directory>/build-wrapper-e2e/` for inspection. The directory is resolved through `cargo metadata --no-deps --format-version 1`, honoring workspace and configured external Cargo targets. Nothing is generated in the source checkout or the OS temporary directory. Remove the `build-wrapper-e2e/` subtree of your Cargo target directory to clean up.
+Shared fixture helpers are in `tests/common/mod.rs`. Source fixtures (including intentionally broken variants in `broken/` subdirectories) are committed under `tests/fixtures/{cargo,cmake,meson,maven,lake,conan,bitbake}/`; tests do not generate source code. Only working copies and build artifacts are placed under `<cargo target_directory>/build-wrapper-e2e/` for inspection. The directory is resolved through `cargo metadata --no-deps --format-version 1`, honoring workspace and configured external Cargo targets. Nothing is generated in the source checkout or the OS temporary directory. Remove the `build-wrapper-e2e/` subtree of your Cargo target directory to clean up.
 
 When a required external tool is missing, its test prints a `SKIP` message and
 returns successfully. For a strict environment where missing toolchains should
@@ -337,6 +417,13 @@ fail the test suite, set:
 ```sh
 BUILD_WRAPPER_E2E_REQUIRED=1 cargo test --tests -- --nocapture
 ```
+
+The Conan fixture has no external package dependencies and uses a separate
+Conan home. The new profile tests exercise BitBake command execution using a
+stand-in executable. The separate standalone BitBake fixture exercises real
+recipe tasks when BitBake is on PATH; it requires a host permitting BitBake
+server startup (Unix-domain sockets). It does not require Yocto layers or
+cross-compilers. Full Yocto image builds are not part of the test suite.
 
 Maven may need to download standard build plugins on its first run. The
 end-to-end suite is not a substitute for the smaller, dependency-free tests in

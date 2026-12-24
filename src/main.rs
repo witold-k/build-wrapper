@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use build_wrapper::{BltRunner, BuildCommands, BuildSystem, SetupMode, StageStatus};
+use build_wrapper::{BltRunner, BuildCommands, BuildConfig, BuildSystem, SetupMode, StageStatus};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,7 +27,7 @@ OPTIONS:
 
     --system SYSTEM
         Override automatic build-system detection.
-        Supported: cargo, cmake, just, lake, lean, make, maven, meson.
+        Supported: bitbake, cargo, cmake, conan, just, lake, lean, make, maven, meson.
 
     -i, --isolated
         Use $HOME/.products/<project path relative to HOME>.
@@ -48,8 +48,15 @@ OPTIONS:
         Skip the setup stage; equivalent to --setup never.
 
     --configure-arg ARG
-        Append an argument to CMake or Meson setup.
+        Append an argument to CMake, Meson or Conan setup.
+        For Conan, shared arguments also reach the build command.
         May be specified multiple times.
+
+    --recipe RECIPE
+        BitBake recipe or image; repeat for multiple targets.
+
+    --test-task TASK
+        Optional BitBake task to execute after a successful build.
 
     --configure
         Run only the configured setup command.
@@ -92,6 +99,8 @@ fn run() -> Result<bool, String> {
     let mut command_file = None;
     let mut setup_mode = SetupMode::Auto;
     let mut config_args = Vec::new();
+    let mut build_targets = Vec::new();
+    let mut test_task = None;
     let mut configure_only = false;
     let mut json = false;
     let mut recursive = None;
@@ -125,6 +134,8 @@ fn run() -> Result<bool, String> {
                 "never" => SetupMode::Never,
                 value => return Err(format!("invalid setup mode: {value}")),
             },
+            "--recipe" => build_targets.push(take_value(&mut args, &arg)?),
+            "--test-task" => test_task = Some(take_value(&mut args, &arg)?),
             "--configure-arg" => config_args.push(take_value(&mut args, &arg)?),
             "--configure" => configure_only = true,
             "--" if configure_only => {
@@ -145,6 +156,7 @@ fn run() -> Result<bool, String> {
     if let Some(root) = recursive {
         if project_explicit || system_name.is_some() || target.is_some()
             || command_file.is_some() || configure_only || !config_args.is_empty()
+            || !build_targets.is_empty() || test_task.is_some()
         {
             return Err("--recursive supports automatic detection, --isolated, --setup and --json only".to_owned());
         }
@@ -160,6 +172,9 @@ fn run() -> Result<bool, String> {
         if !config_args.is_empty() {
             return Err("--configure-arg cannot be combined with --commands".to_owned());
         }
+        if !build_targets.is_empty() || test_task.is_some() {
+            return Err("--recipe and --test-task cannot be combined with --commands".to_owned());
+        }
         let contents = fs::read_to_string(&config_path)
             .map_err(|e| format!("cannot read {}: {e}", config_path.display()))?;
         serde_json::from_str(&contents)
@@ -171,16 +186,23 @@ fn run() -> Result<bool, String> {
             None => BuildSystem::detect(&project)
                 .ok_or("cannot detect build system; use --system or --commands")?,
         };
+        if system == BuildSystem::Bitbake && target.is_some() {
+            return Err("BitBake uses its initialized build directory; use --project instead of --target".to_owned());
+        }
+        if system == BuildSystem::Conan && !configure_only && !project.join("conanfile.py").is_file() {
+            return Err("Conan builds require conanfile.py; for conanfile.txt use --configure or provide a native build via --commands".to_owned());
+        }
         let target = select_target(&project, system, target, isolated)?;
         setup_marker = system.setup_marker(&project, &target);
-        if setup_marker.is_none() && !config_args.is_empty() {
-            return Err("--configure-arg is only supported for CMake and Meson".to_owned());
-        }
-        system.commands_with_config_args(&project, &target, &config_args)
+        let mut config = BuildConfig::new(&project, target);
+        config.setup_args = config_args;
+        config.build_targets = build_targets;
+        config.test_task = test_task;
+        system.commands_with_config(&config)?
     };
     if configure_only {
         let setup = commands.setup.as_ref()
-            .ok_or("--configure requires a configured setup command (CMake or Meson)")?;
+            .ok_or("--configure requires a configured setup command")?;
         let output = build_wrapper::process::execute(setup, &project)
             .map_err(|err| format!("cannot launch configure command: {err}"))?;
         if json {
@@ -248,10 +270,8 @@ fn select_target(project: &Path, system: BuildSystem, explicit: Option<PathBuf>,
             }
             Some(home.join(".products").join(relative))
         });
-    if let Some(path) = candidate {
-        if supported && (isolated || path.is_dir()) {
-            return Ok(path);
-        }
+    if let Some(path) = candidate.filter(|path| supported && (isolated || path.is_dir())) {
+        return Ok(path);
     }
     if isolated {
         return Err("isolated builds require a source directory below HOME, outside .products".to_owned());
@@ -265,6 +285,11 @@ fn discover(root: &Path) -> Result<Vec<(PathBuf, BuildSystem)>, String> {
     let mut pending = vec![root];
     let mut projects = Vec::new();
     while let Some(dir) = pending.pop() {
+        // Yocto work trees contain generated projects and must be built with
+        // explicit recipe selection rather than recursively as native projects.
+        if BuildSystem::is_bitbake_build_dir(&dir) || dir.join("oe-init-build-env").is_file() {
+            continue;
+        }
         if let Some(system) = BuildSystem::detect(&dir) {
             projects.push((dir.clone(), system));
         }

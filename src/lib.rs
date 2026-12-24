@@ -13,6 +13,6 @@ pub mod process;
 pub mod result;
 
 pub use blt::{BltRunner, BuildError, SetupMode};
-pub use build_system::BuildSystem;
+pub use build_system::{BuildConfig, BuildSystem};
 pub use command::{BuildCommands, CommandSpec};
 pub use result::{RunReport, Stage, StageResult, StageStatus};
