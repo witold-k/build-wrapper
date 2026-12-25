@@ -104,6 +104,27 @@ After expanding build-system, language, environment and initialization support, 
 - [ ] Integrate the normalized report and file-selection hints into aiagents through the Rust API and/or JSON contract.
 - [ ] Add checked-in success/failure fixtures and Rust regression tests per toolchain, including C/C++ compiler and linker errors, Rust errors, lint/test failures, malformed diagnostics and container path mapping. Verify actual file-selection quality against expected evidence.
 
+## P1 — Execution controls and developer workflow
+
+- [ ] Select individual stages (`--build`, `--lint`, `--test`) or combinations; support explicit stage exclusions such as `--no-lint`. Preserve the default pipeline, document prerequisite handling, and compose with update and clipboard capture.
+- [ ] Clean and rebuild (`--clean`, `--rebuild`) using native commands; protect shared workspace output directories, external caches and unrelated projects from deletion.
+- [ ] Build plan / dry run (`--plan`, including `--json`): report detected systems, environment, paths, commands and stage decisions without executing build/update commands or mutating the project; distinguish necessary read-only metadata probes.
+- [ ] Timeouts and process control: per-stage and overall limits, Ctrl+C forwarding, child-process cleanup, container/remote cancellation where supported, and distinct timeout/cancellation/failure statuses.
+- [ ] Toolchain diagnostics (`--doctor`, including JSON): check required and optional tools, versions, configuration, environment and runtime availability; distinguish missing infrastructure from source failures.
+- [ ] Unified debug/release profiles and job limits (`--debug`, `--release`, `--jobs N`), mapped to documented native semantics; reject unsupported options and handle reconfiguration safely.
+- [ ] Add Rust regression and integration tests for these controls, including failures, shared workspaces and environment wrappers.
+
+## P2 — Build history and incremental orchestration
+
+- [ ] Build history (`--history`, `--last`): persist versioned reports with project, revision, configuration, environment and duration; define retention, storage and sensitive-output handling.
+- [ ] Diagnostic comparison (`--diff`): stable diagnostic identities, new/resolved/persistent errors and warnings, timing differences and explicit uncertainty when runs are not comparable; expose results to aiagents.
+- [ ] Changed-project selection (`--recursive --changed`): use version-control changes and dependency information to include affected downstream projects; handle untracked files, configuration changes and unknown dependencies conservatively.
+- [ ] Parallel recursive builds: bounded concurrency, dependency ordering, shared workspace/output/cache awareness, cancellation and deterministic aggregate reports; delegate native parallelism to each build system.
+
+## P3 — Agent interoperability
+
+- [ ] Evaluate an MCP interface exposing build plans, execution, diagnostics and history through the existing Rust API, with explicit execution permissions and cancellation. Keep LLM reasoning and source repair outside build-wrapper.
+
 ## Publication milestone
 
 - [ ] Complete the planned build-system/language, environment and stub-generation scope, or explicitly document deferred integrations.
