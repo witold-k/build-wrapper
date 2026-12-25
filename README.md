@@ -425,7 +425,7 @@ Use `--setup always` when changing options in an existing build directory: `auto
 
 ### Manual configuration only
 
-Use `--configure -- ARG...` to execute the underlying **setup command only**, with additional arguments forwarded unchanged. Build, lint and test are **not** run.
+Use `--configure -- ARG...` to execute configuration without building, linting or testing the project. Additional arguments are forwarded unchanged to the underlying setup command.
 
 ```sh
 # CMake
@@ -440,6 +440,27 @@ build-wrapper --project . --system meson --configure -- \
 build-wrapper --project . --system cmake --target build-debug \
   --configure -- -DCMAKE_BUILD_TYPE=Debug
 ```
+
+For Meson projects with `conanfile.txt`, configuration-only mode also runs
+the normal automatic Conan bootstrap and preparation stages before Meson
+setup: check the default profile, detect it only if absent, export declared
+local recipes, then run `conan install`. Pixi wrapping and the generated
+Meson native file are identical to the full pipeline. A missing dependency
+may itself need to be built by Conan; the Meson project is not compiled.
+
+```sh
+anyb --configure -- -Dboard=te0821_te0701
+anyb
+```
+
+Meson options are passed only to Meson setup, not to the Conan preparation
+command. When the Meson build directory is already configured, explicit
+`--configure` adds `--reconfigure` unless `--reconfigure` or `--wipe`
+was supplied. It does not clean the build directory or the Conan cache.
+With `--json`, this multi-stage configuration reports the normal
+`stages` array ending at Setup; on failure subsequent configuration stages
+are marked NotRun. Existing single-command configuration retains its
+original output format.
 
 The `--` separates wrapper options from the underlying build-system arguments. `--configure` also works with a custom JSON setup command, but additional `--configure-arg` or passthrough arguments cannot be combined with `--commands`.
 

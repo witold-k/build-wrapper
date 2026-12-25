@@ -18,8 +18,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install Conan 2
-        run: python -m pip install "conan>=2,<3"
+      - name: Install Conan 2, Meson and Ninja
+        run: python -m pip install "conan>=2,<3" "meson>=1.4" ninja
       - name: Build all targets
         run: cargo build --all-targets
       - name: Tests

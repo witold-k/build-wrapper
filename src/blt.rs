@@ -12,6 +12,7 @@ use std::path::PathBuf;
 #[derive(Debug)]
 pub enum BuildError {
     MissingBuildCommand,
+    MissingSetupCommand,
     InvalidProjectDirectory(PathBuf),
 }
 
@@ -19,6 +20,7 @@ impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingBuildCommand => write!(f, "no build command configured"),
+            Self::MissingSetupCommand => write!(f, "no setup command configured"),
             Self::InvalidProjectDirectory(path) => {
                 write!(f, "project directory does not exist: {}", path.display())
             }
@@ -50,6 +52,8 @@ pub struct BltRunner {
     pub profile_detect: Option<CommandSpec>,
     pub recipe_exports: Vec<CommandSpec>,
     pub install: Option<CommandSpec>,
+    /// Run bootstrap, preparation and setup only (no build, lint, test or install).
+    pub configure_only: bool,
     pub run_setup: bool,
     pub setup_mode: SetupMode,
     pub setup_marker: Option<PathBuf>,
@@ -65,6 +69,7 @@ impl BltRunner {
             profile_detect: None,
             recipe_exports: Vec::new(),
             install: None,
+            configure_only: false,
             run_setup: true,
             setup_mode: SetupMode::Always,
             setup_marker: None,
@@ -106,7 +111,11 @@ impl BltRunner {
         mut before_stage: impl FnMut(Stage),
         mut after_stage: impl FnMut(&StageResult),
     ) -> Result<RunReport, BuildError> {
-        if self.commands.build.is_none() {
+        if self.configure_only {
+            if self.commands.setup.is_none() {
+                return Err(BuildError::MissingSetupCommand);
+            }
+        } else if self.commands.build.is_none() {
             return Err(BuildError::MissingBuildCommand);
         }
         if !self.project_dir.is_dir() {
@@ -114,19 +123,20 @@ impl BltRunner {
                 self.project_dir.clone(),
             ));
         }
-        let setup_enabled = self.run_setup
-            && match self.setup_mode {
-                SetupMode::Always => true,
-                SetupMode::Never => false,
-                SetupMode::Auto => self.setup_marker.as_ref().is_none_or(|marker| {
-                    let marker = if marker.is_absolute() {
-                        marker.clone()
-                    } else {
-                        self.project_dir.join(marker)
-                    };
-                    !marker.is_file()
-                }),
-            };
+        let setup_enabled = self.configure_only
+            || (self.run_setup
+                && match self.setup_mode {
+                    SetupMode::Always => true,
+                    SetupMode::Never => false,
+                    SetupMode::Auto => self.setup_marker.as_ref().is_none_or(|marker| {
+                        let marker = if marker.is_absolute() {
+                            marker.clone()
+                        } else {
+                            self.project_dir.join(marker)
+                        };
+                        !marker.is_file()
+                    }),
+                });
         let mut results = Vec::new();
         let mut stages = Vec::new();
         if self.profile_check.is_some() {
@@ -148,12 +158,16 @@ impl BltRunner {
                     None
                 },
             ),
-            (Stage::Build, self.commands.build.as_ref()),
-            (Stage::Lint, self.commands.lint.as_ref()),
-            (Stage::Test, self.commands.test.as_ref()),
         ]);
-        if self.install.is_some() {
-            stages.push((Stage::Install, self.install.as_ref()));
+        if !self.configure_only {
+            stages.extend([
+                (Stage::Build, self.commands.build.as_ref()),
+                (Stage::Lint, self.commands.lint.as_ref()),
+                (Stage::Test, self.commands.test.as_ref()),
+            ]);
+            if self.install.is_some() {
+                stages.push((Stage::Install, self.install.as_ref()));
+            }
         }
         let mut default_profile_exists = false;
         let mut failed = false;

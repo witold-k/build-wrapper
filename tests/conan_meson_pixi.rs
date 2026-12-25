@@ -36,8 +36,8 @@ impl Fixture {
         .unwrap();
         Command::new(env!("CARGO_BIN_EXE_build-wrapper"))
             .current_dir(&self.0)
-            .args(args)
             .arg("--json")
+            .args(args)
             .env("PATH", path)
             .env("PIXI_BIN", self.0.join("bin/pixi"))
             .env("CONAN_HOME", self.0.join("conan-home"))
@@ -86,6 +86,7 @@ install)
     test -f exported || exit 84
     test "$2" = . || exit 83
     test "$3" = --output-folder || exit 82
+    test "$#" = 5 && test "$5" = --build=missing || exit 80
     mkdir -p "$4"
     printf '[binaries]\n' > "$4/conan_meson_native.ini"
     printf 'CONAN\n'
@@ -93,7 +94,29 @@ install)
 *) exit 81 ;;
 esac"#,
         );
-        self.write_executable("meson", "test \"$TEST_PIXI\" = activated || exit 91\naction=$1\nif [ \"$action\" = setup ]; then\n    target=$2\n    test \"$3\" = --native-file || exit 88\n    test -f \"$4\" || exit 87\n    mkdir -p \"$target/meson-private\" \"$target/meson-info\"\n    touch \"$target/meson-private/coredata.dat\"\n    printf '[]\\n' > \"$target/meson-info/intro-targets.json\"\nfi\nprintf 'MESON:%s\\n' \"$action\"");
+        self.write_executable(
+            "meson",
+            r#"test "$TEST_PIXI" = activated || exit 91
+action=$1
+printf '%s\n' "$action" >> meson-calls
+if [ "$action" = setup ]; then
+    target=$2
+    shift 2
+    native=
+    while [ "$#" -gt 0 ]; do
+        if [ "$1" = --native-file ]; then
+            shift
+            native=$1
+        fi
+        shift
+    done
+    test -f "$native" || exit 87
+    mkdir -p "$target/meson-private" "$target/meson-info"
+    touch "$target/meson-private/coredata.dat"
+    printf '[]\n' > "$target/meson-info/intro-targets.json"
+fi
+printf 'MESON:%s\n' "$action""#,
+        );
     }
 }
 impl Drop for Fixture {
@@ -143,6 +166,115 @@ fn meson_conan_project_uses_pixi_and_runs_dependencies_first() {
     assert_eq!(
         fs::read_to_string(f.0.join("profile")).unwrap(),
         "custom profile"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn configure_only_prepares_conan_and_reconfigures_meson_without_building() {
+    let f = Fixture::new();
+    f.tools();
+    fs::write(f.0.join("pixi.toml"), "").unwrap();
+
+    for (board, existing) in [("te0821_te0701", false), ("te0821_te0706", true)] {
+        let board_arg = format!("-Dboard={board}");
+        let output = f.run(&["--configure", "--", &board_arg]);
+        assert!(output.status.success(), "{output:?}");
+        let report: RunReport = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            report.stages.iter().map(|s| s.stage).collect::<Vec<_>>(),
+            [
+                Stage::ProfileCheck,
+                Stage::ProfileDetect,
+                Stage::RecipeExport,
+                Stage::Prepare,
+                Stage::Setup,
+            ]
+        );
+        assert_eq!(
+            report.stages[1].status,
+            if existing {
+                StageStatus::Skipped
+            } else {
+                StageStatus::Succeeded
+            }
+        );
+        let prepare = report.stages[3].command.as_ref().unwrap();
+        let setup = report.stages[4].command.as_ref().unwrap();
+        assert!(!prepare.args.contains(&board_arg));
+        assert!(setup.args.contains(&board_arg));
+        assert!(setup.args.contains(&"--native-file".to_owned()));
+        assert_eq!(setup.args.contains(&"--reconfigure".to_owned()), existing);
+        assert!(f.0.join("build/conan_meson_native.ini").is_file());
+        assert_eq!(report.stages[4].stdout, "MESON:setup\n");
+        fs::write(f.0.join("profile"), "user-owned profile").unwrap();
+    }
+    assert_eq!(
+        fs::read_to_string(f.0.join("profile")).unwrap(),
+        "user-owned profile"
+    );
+    assert_eq!(
+        fs::read_to_string(f.0.join("meson-calls")).unwrap(),
+        "setup\nsetup\n"
+    );
+
+    // A normal build uses the configuration instead of running setup again.
+    let output = f.run(&[]);
+    assert!(output.status.success(), "{output:?}");
+    let report: RunReport = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report.stages[4].status, StageStatus::Skipped);
+    assert_eq!(report.stages[5].stage, Stage::Build);
+}
+
+#[cfg(unix)]
+#[test]
+fn configure_only_failure_stops_before_meson_and_reports_stage() {
+    for (script, stage) in [
+        ("exit 13", Stage::ProfileCheck),
+        (
+            r#"if [ "$2" = list ]; then printf '[]'; else exit 14; fi"#,
+            Stage::ProfileDetect,
+        ),
+        (
+            r#"if [ "$1" = profile ]; then printf '["default"]'; else exit 15; fi"#,
+            Stage::RecipeExport,
+        ),
+        (
+            r#"case "$1" in profile) printf '["default"]';; export) exit 0;; install) exit 17;; esac"#,
+            Stage::Prepare,
+        ),
+    ] {
+        let f = Fixture::new();
+        f.tools();
+        fs::write(f.0.join("pixi.toml"), "").unwrap();
+        f.write_executable("conan", script);
+        let output = f.run(&["--configure", "--", "-Dboard=te0821_te0701"]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let report: RunReport = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report.first_failure().unwrap().stage, stage);
+        assert_eq!(report.stages.last().unwrap().stage, Stage::Setup);
+        assert_eq!(report.stages.last().unwrap().status, StageStatus::NotRun);
+        assert!(!f.0.join("meson-calls").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn configure_only_meson_failure_does_not_run_build() {
+    let f = Fixture::new();
+    f.tools();
+    fs::write(f.0.join("pixi.toml"), "").unwrap();
+    f.write_executable("meson", "printf '%s\n' \"$1\" >> meson-calls; exit 23");
+    let output = f.run(&["--configure", "--", "-Dboard=te0821_te0701"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: RunReport = serde_json::from_slice(&output.stdout).unwrap();
+    let failure = report.first_failure().unwrap();
+    assert_eq!(failure.stage, Stage::Setup);
+    assert_eq!(failure.exit_code, Some(23));
+    assert_eq!(report.stages.last().unwrap().stage, Stage::Setup);
+    assert_eq!(
+        fs::read_to_string(f.0.join("meson-calls")).unwrap(),
+        "setup\n"
     );
 }
 
@@ -342,4 +474,67 @@ fn actual_conan_bootstraps_empty_cache_and_preserves_profile() {
     let report: RunReport = serde_json::from_slice(&second.stdout).unwrap();
     assert_eq!(report.stages[1].status, StageStatus::Skipped);
     assert_eq!(fs::read_to_string(profile).unwrap(), contents);
+}
+
+#[cfg(unix)]
+#[test]
+fn actual_conan_meson_configuration_selects_board_without_project_build() {
+    for tool in ["conan", "meson", "ninja", "cc"] {
+        if !Command::new(tool)
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            eprintln!("skipping: {tool} unavailable");
+            return;
+        }
+    }
+    let f = Fixture::new();
+    f.tools();
+    fs::remove_file(f.0.join("bin/conan")).unwrap();
+    fs::remove_file(f.0.join("bin/meson")).unwrap();
+    fs::write(f.0.join("pixi.toml"), "").unwrap();
+    fs::write(
+        f.0.join("meson.build"),
+        "project('fixture', 'c')\nprobe = executable('probe', 'main.c')\ntest('probe', probe)\n",
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("meson_options.txt"),
+        "option('board', type: 'combo', choices: ['te0821_te0701', 'te0821_te0706'])\n",
+    )
+    .unwrap();
+    fs::write(f.0.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(
+        f.0.join("recipes/local tool/conanfile.py"),
+        "from conan import ConanFile\nclass LocalTool(ConanFile):\n    name = 'local_tool'\n    version = '1.0'\n    package_type = 'application'\n",
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("conanfile.txt"),
+        "[tool_requires]\nlocal_tool/1.0\n[generators]\nMesonToolchain\nVirtualBuildEnv\n",
+    )
+    .unwrap();
+    let disabled = Command::new("conan")
+        .args(["remote", "disable", "conancenter"])
+        .env("CONAN_HOME", f.0.join("conan-home"))
+        .output()
+        .unwrap();
+    assert!(disabled.status.success(), "{disabled:?}");
+
+    for board in ["te0821_te0701", "te0821_te0706"] {
+        let board_arg = format!("-Dboard={board}");
+        let output = f.run(&["--configure", "--", &board_arg]);
+        assert!(output.status.success(), "{output:?}");
+        let options: Vec<serde_json::Value> = serde_json::from_slice(
+            &fs::read(f.0.join("build/meson-info/intro-buildoptions.json")).unwrap(),
+        )
+        .unwrap();
+        let option = options.iter().find(|o| o["name"] == "board").unwrap();
+        assert_eq!(option["value"], board);
+        assert!(!f.0.join("build/probe").exists());
+    }
+    let output = f.run(&[]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(f.0.join("build/probe").is_file());
 }

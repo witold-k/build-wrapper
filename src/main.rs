@@ -90,7 +90,7 @@ OPTIONS:
         Supported: Cargo, CMake, Meson.
 
     --configure
-        Run only the configured setup command.
+        Run setup (including Conan preparation for Meson projects), without building.
         Use --configure -- ARGS... to forward additional setup arguments.
 
     --json
@@ -416,9 +416,6 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
         if let Some((prepare, native_file)) =
             conan_meson_prepare(&project, system, &config.target_dir)
         {
-            if configure_only {
-                return Err("Meson with conanfile.txt needs Conan installation first; run the full pipeline or use --system conan --configure".into());
-            }
             commands
                 .setup
                 .as_mut()
@@ -430,7 +427,20 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
                 ]);
             prepare_command = Some(prepare);
         }
-        if !configure_only && (prepare_command.is_some() || system == BuildSystem::Conan) {
+        if system == BuildSystem::Meson
+            && configure_only
+            && setup_marker.as_ref().is_some_and(|marker| marker.is_file())
+        {
+            let setup = commands.setup.as_mut().expect("Meson always has setup");
+            if !setup
+                .args
+                .iter()
+                .any(|arg| arg == "--reconfigure" || arg == "--wipe")
+            {
+                setup.args.push("--reconfigure".into());
+            }
+        }
+        if prepare_command.is_some() || (!configure_only && system == BuildSystem::Conan) {
             bootstrap = Some(conan_bootstrap(&project, &environment)?);
         }
         commands
@@ -439,14 +449,15 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
     let prepare_command = prepare_command
         .map(|cmd| environment.wrap_command(cmd))
         .transpose()?;
-    if !json && !configure_only {
+    let staged_configure = configure_only && prepare_command.is_some();
+    if !json && (!configure_only || staged_configure) {
         match detected_system {
             Some(system) => eprintln!("## [BLT] Build system: {system:?}"),
             None => eprintln!("## [BLT] Build system: Custom"),
         }
         eprintln!("## [BLT] Environment: {environment}");
     }
-    if configure_only {
+    if configure_only && !staged_configure {
         let setup = commands
             .setup
             .as_ref()
@@ -480,6 +491,7 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
     }
     let mut runner = BltRunner::new(&project, commands);
     runner.prepare = prepare_command;
+    runner.configure_only = configure_only;
     runner.install = install_command;
     if let Some(bootstrap) = bootstrap {
         bootstrap.apply(&mut runner);
