@@ -85,3 +85,29 @@ run_target('lint', command: [sh, '-c', 'echo lint >> calls'])
     assert_eq!(report.stages[3].status, StageStatus::NotRun);
     assert_eq!(std::fs::read_to_string(&calls).unwrap(), "build\n");
 }
+
+#[test]
+fn meson_test_stage_requires_registered_tests() {
+    if !toolchain("Meson/C++", &["meson", "ninja", "c++"]) {
+        return;
+    }
+    let project = Project::new("meson");
+    let meson_file = project.0.join("meson.build");
+    std::fs::write(
+        &meson_file,
+        "project('wrapper_e2e', 'cpp')\nexample = executable('example', 'main.cpp')\n",
+    )
+    .unwrap();
+    let no_tests = run(&project.0, BuildSystem::Meson);
+    assert_pass(&no_tests);
+    assert_eq!(no_tests.stages[3].status, StageStatus::Skipped);
+
+    std::fs::write(
+        &meson_file,
+        "project('wrapper_e2e', 'cpp')\nexample = executable('example', 'main.cpp')\ntest('example', example)\n",
+    )
+    .unwrap();
+    let with_tests = run(&project.0, BuildSystem::Meson);
+    assert_pass(&with_tests);
+    assert_eq!(with_tests.stages[3].status, StageStatus::Succeeded);
+}

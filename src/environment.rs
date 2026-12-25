@@ -118,6 +118,7 @@ impl ExecutionEnvironment {
         wrapped.args.append(&mut command.args);
         wrapped.env = std::mem::take(&mut command.env);
         wrapped.when_meson_target = command.when_meson_target.take();
+        wrapped.when_meson_tests = command.when_meson_tests.take();
         Ok(wrapped)
     }
 

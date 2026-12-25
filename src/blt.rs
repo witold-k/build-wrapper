@@ -256,6 +256,21 @@ impl BltRunner {
     }
 
     fn command_enabled(&self, cmd: &CommandSpec) -> Result<bool, String> {
+        if let Some(inventory) = &cmd.when_meson_tests {
+            let path = self.project_dir.join(inventory);
+            // If Conan did not configure a Meson build, no Meson test stage
+            // exists. An existing but invalid inventory is an error.
+            let contents = match fs::read(&path) {
+                Ok(contents) => contents,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(format!("cannot read Meson tests {}: {err}", path.display())),
+            };
+            let tests: Vec<serde_json::Value> = serde_json::from_slice(&contents)
+                .map_err(|err| format!("invalid Meson tests {}: {err}", path.display()))?;
+            if tests.is_empty() {
+                return Ok(false);
+            }
+        }
         let Some(condition) = &cmd.when_meson_target else {
             return Ok(true);
         };

@@ -282,9 +282,25 @@ impl BuildSystem {
                         "--build=missing",
                     ])
                 });
+                // Conan drives the build, but projects using Meson should
+                // expose Meson's tests as a separate BLT stage. Check the
+                // generated test inventory after the Conan build completes.
+                let test = project.join("meson.build").is_file().then(|| {
+                    CommandSpec {
+                        when_meson_tests: Some(target.join("meson/meson-info/intro-tests.json")),
+                        ..CommandSpec::new("meson").args([
+                            "test".to_owned(),
+                            "-C".to_owned(),
+                            target.join("meson").to_string_lossy().into_owned(),
+                            "--no-rebuild".to_owned(),
+                            "--print-errorlogs".to_owned(),
+                        ])
+                    }
+                });
                 BuildCommands {
                     setup: Some(setup),
                     build,
+                    test,
                     ..Default::default()
                 }
             }
@@ -337,13 +353,16 @@ impl BuildSystem {
                     }),
                     ..CommandSpec::new("meson").args(["compile", "-C", &t, "lint"])
                 }),
-                test: Some(CommandSpec::new("meson").args([
-                    "test".to_owned(),
-                    "-C".to_owned(),
-                    t,
-                    "--no-rebuild".to_owned(),
-                    "--print-errorlogs".to_owned(),
-                ])),
+                test: Some(CommandSpec {
+                    when_meson_tests: Some(target.join("meson-info/intro-tests.json")),
+                    ..CommandSpec::new("meson").args([
+                        "test".to_owned(),
+                        "-C".to_owned(),
+                        t,
+                        "--no-rebuild".to_owned(),
+                        "--print-errorlogs".to_owned(),
+                    ])
+                }),
             },
             Self::Lake => BuildCommands {
                 build: Some(CommandSpec::new("lake").args(["build"])),

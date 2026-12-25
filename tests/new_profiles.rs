@@ -227,6 +227,11 @@ mod cli {
                         r#"[{"name":"lint"}]"#,
                     )
                     .unwrap();
+                    fs::write(
+                        target.join("meson-info/intro-tests.json"),
+                        r#"[{"name":"example"}]"#,
+                    )
+                    .unwrap();
                     fake_tool(&project, "meson", "printf '%s\n' \"$@\"")
                 }
                 _ => unreachable!(),

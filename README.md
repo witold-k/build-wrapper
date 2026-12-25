@@ -178,7 +178,7 @@ Git, SVN, Mercurial, Bazaar, then Pijul. `--update` is not combined with
 | System | Detection file | Configure/setup | Build | Lint | Test |
 | --- | --- | --- | --- | --- | --- |
 | BitBake | `conf/local.conf` and `conf/bblayers.conf` | Pre-initialized environment | `bitbake <recipe>` | — | Optional explicit task |
-| Conan 2 | `conanfile.py` or `conanfile.txt` | `conan install` | `conan build` (Python recipe only) | — | — |
+| Conan 2 | `conanfile.py` or `conanfile.txt` | `conan install` | `conan build` (Python recipe only) | — | Meson tests when a Meson build registers tests |
 | Cargo | `Cargo.toml` | — | `cargo build` | `cargo clippy` | `cargo test` |
 | CMake | `CMakeLists.txt` | `cmake -S … -B … -G Ninja` | `cmake --build` | — | `ctest` |
 | Meson | `meson.build` | `meson setup` | `meson compile` | Optional `lint` target | `meson test --no-rebuild` |
@@ -192,6 +192,13 @@ When multiple project files exist, detection prefers **BitBake → Cargo → Lak
 The default output directory is `build` for Conan, CMake, Meson and Make, and `target` for Just and Maven; Lean uses `.lake/build`. Cargo resolves its actual target directory using `cargo metadata --no-deps --format-version=1` and reads `target_directory` in Rust with serde_json. The query runs in the project directory and in the same execution environment as the build (including Pixi), honoring Cargo workspace roots, `CARGO_TARGET_DIR` and Cargo configuration. If metadata fails or is invalid the CLI reports the error instead of guessing a path. Explicit `--target DIR` and selected isolated directories take precedence and bypass the probe. Relative target overrides are resolved under the project directory. BitBake uses its initialized build directory instead.
 
 ## Meson lint and tests
+
+For Meson builds, the Test stage uses the configured
+`meson-info/intro-tests.json` inventory after compilation. A nonempty test
+inventory runs `meson test`; an empty or absent inventory skips the stage.
+An invalid inventory causes a failure rather than a misleading skip.
+The Conan+Meson profile uses the same rule for its nested `meson` build directory.
+
 
 After the build, the wrapper reads Meson's configured target introspection
 (`meson-info/intro-targets.json`). If a target named `lint` exists it runs
@@ -274,7 +281,11 @@ build, such as profiles, settings, options, or lockfile references; the wrapper
 passes them to both commands to keep dependency resolution consistent. Setup
 runs in auto mode each time (no universal configuration marker exists).
 `--no-setup` skips the separate installation stage, but Conan's build command
-can still install dependencies. No generic lint/test commands are assumed.
+can still install dependencies. No generic lint command is assumed. When a
+Python Conan recipe also has `meson.build`, the separate Test stage runs
+`meson test -C <target>/meson --no-rebuild --print-errorlogs` only if
+`<target>/meson/meson-info/intro-tests.json` contains registered tests. Other
+Conan recipes do not acquire a test command.
 
 A text-only recipe specifies dependencies rather than how to compile the
 project. Use `--configure` to install dependencies, or `--commands` to specify

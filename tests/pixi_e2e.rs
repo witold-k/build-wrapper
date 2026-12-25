@@ -154,6 +154,7 @@ mod unix {
         let info = component.join("build/meson-info");
         fs::create_dir_all(&info).unwrap();
         fs::write(info.join("intro-targets.json"), "[]").unwrap();
+        fs::write(info.join("intro-tests.json"), r#"[{"name":"example"}]"#).unwrap();
         executable(
             &bin.join("pixi"),
             "#!/bin/sh\n[ \"$1\" = run ] && [ \"$2\" = --manifest-path ] && [ -f \"$3\" ] && [ \"$4\" = --executable ] || exit 98\nshift 4\nif [ \"$1\" = --environment ]; then [ \"$2\" = dev ] || exit 97; shift 2; fi\n[ \"$1\" = -- ] || exit 96\nshift\nexport PIXI_TEST=active\nexec \"$@\"\n",

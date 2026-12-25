@@ -22,6 +22,8 @@ pub struct CommandSpec {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when_meson_target: Option<MesonTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_meson_tests: Option<PathBuf>,
 }
 
 impl CommandSpec {
@@ -31,6 +33,7 @@ impl CommandSpec {
             args: Vec::new(),
             env: BTreeMap::new(),
             when_meson_target: None,
+            when_meson_tests: None,
         }
     }
 

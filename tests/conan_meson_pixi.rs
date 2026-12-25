@@ -538,3 +538,59 @@ fn actual_conan_meson_configuration_selects_board_without_project_build() {
     assert!(output.status.success(), "{output:?}");
     assert!(f.0.join("build/probe").is_file());
 }
+
+#[cfg(unix)]
+#[test]
+fn conan_meson_runs_registered_tests_as_separate_stage() {
+    let f = Fixture::new();
+    f.tools();
+    fs::remove_file(f.0.join("conanfile.txt")).unwrap();
+    fs::write(f.0.join("conanfile.py"), "").unwrap();
+    fs::write(f.0.join("pixi.toml"), "").unwrap();
+    fs::write(f.0.join("profile"), "already detected").unwrap();
+    f.write_executable(
+        "conan",
+        r#"test "$TEST_PIXI" = activated || exit 91
+case "$1" in
+profile)
+  if [ "$2" = list ]; then printf '{"profiles":["default"]}'; else exit 88; fi ;;
+export) exit 0 ;;
+install) mkdir -p build/generators; exit 0 ;;
+build)
+  mkdir -p build/meson/meson-info
+  rm -f build/meson/meson-info/intro-tests.json
+  if [ -f tests-inventory ]; then
+    cp tests-inventory build/meson/meson-info/intro-tests.json
+  fi
+  exit 0 ;;
+*) exit 89 ;;
+esac"#,
+    );
+    fs::write(f.0.join("tests-inventory"), r#"[{"name":"allocctest"}]"#).unwrap();
+
+    let result = f.run(&[]);
+    assert!(result.status.success(), "{result:?}");
+    let report: RunReport = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report.stages.last().unwrap().stage, Stage::Test);
+    assert_eq!(report.stages.last().unwrap().status, StageStatus::Succeeded);
+    assert_eq!(fs::read_to_string(f.0.join("meson-calls")).unwrap(), "test\n");
+
+    fs::write(f.0.join("tests-inventory"), "[]").unwrap();
+    let result = f.run(&[]);
+    assert!(result.status.success(), "{result:?}");
+    let report: RunReport = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report.stages.last().unwrap().status, StageStatus::Skipped);
+    assert_eq!(fs::read_to_string(f.0.join("meson-calls")).unwrap(), "test\n");
+
+    fs::remove_file(f.0.join("tests-inventory")).unwrap();
+    let result = f.run(&[]);
+    assert!(result.status.success(), "{result:?}");
+    let report: RunReport = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report.stages.last().unwrap().status, StageStatus::Skipped);
+
+    fs::write(f.0.join("tests-inventory"), "invalid json").unwrap();
+    let result = f.run(&[]);
+    assert!(!result.status.success());
+    let report: RunReport = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report.stages.last().unwrap().status, StageStatus::Failed);
+}
