@@ -9,10 +9,12 @@
 pub mod blt;
 pub mod build_system;
 pub mod command;
+pub mod environment;
 pub mod process;
 pub mod result;
 
 pub use blt::{BltRunner, BuildError, SetupMode};
 pub use build_system::{BuildConfig, BuildSystem};
-pub use command::{BuildCommands, CommandSpec};
+pub use command::{BuildCommands, CommandSpec, MesonTarget};
+pub use environment::{EnvironmentMode, ExecutionEnvironment};
 pub use result::{RunReport, Stage, StageResult, StageStatus};

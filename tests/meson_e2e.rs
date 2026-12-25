@@ -14,6 +14,7 @@ fn cpp_meson_end_to_end() {
     assert_pass(&first);
     assert_eq!(first.stages[0].status, StageStatus::Succeeded);
     assert_eq!(first.stages[3].status, StageStatus::Succeeded);
+    assert_eq!(first.stages[2].status, StageStatus::Skipped);
     let second = run(&project.0, BuildSystem::Meson);
     assert_pass(&second);
     assert_eq!(second.stages[0].status, StageStatus::Skipped);
@@ -21,3 +22,55 @@ fn cpp_meson_end_to_end() {
     assert_build_fails(&run(&project.0, BuildSystem::Meson));
 }
 
+
+#[cfg(unix)]
+#[test]
+fn meson_lint_is_separate_and_test_does_not_repeat_build() {
+    if !toolchain("Meson/C++", &["meson", "ninja", "c++", "sh"]) {
+        return;
+    }
+    let project = Project::new("meson");
+    let meson_file = project.0.join("meson.build");
+    let base = std::fs::read_to_string(&meson_file).unwrap();
+    let build_script = r#"
+sh = find_program('sh')
+counted = custom_target('counted-build',
+  output: 'build.stamp',
+  command: [sh, '-c', 'echo build >> calls; touch "$1"', 'sh', '@OUTPUT@'],
+  build_always_stale: true,
+  build_by_default: true)
+test('counted-test', sh, args: ['-c', 'echo test >> calls'], depends: counted)
+"#;
+    let lint_script = r#"
+run_target('lint', command: [sh, '-c', 'echo lint >> calls'])
+"#;
+    std::fs::write(&meson_file, format!("{base}{build_script}{lint_script}")).unwrap();
+    let calls = project.0.join("build/calls");
+    let report = run(&project.0, BuildSystem::Meson);
+    assert_pass(&report);
+    assert_eq!(report.stages[2].status, StageStatus::Succeeded);
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "build\nlint\ntest\n");
+
+    // An incremental build still runs the stale target only once.
+    std::fs::write(&calls, "").unwrap();
+    let report = run(&project.0, BuildSystem::Meson);
+    assert_pass(&report);
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "build\nlint\ntest\n");
+
+    // A changed target must be discovered after Meson regenerates.
+    std::fs::write(&calls, "").unwrap();
+    std::fs::write(&meson_file, format!("{base}{build_script}")).unwrap();
+    let report = run(&project.0, BuildSystem::Meson);
+    assert_pass(&report);
+    assert_eq!(report.stages[2].status, StageStatus::Skipped);
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "build\ntest\n");
+
+    // A failed lint prevents the test stage.
+    std::fs::write(&calls, "").unwrap();
+    std::fs::write(&meson_file, format!("{base}{build_script}\nrun_target('lint', command: [sh, '-c', 'exit 1'])\n")).unwrap();
+    let report = run(&project.0, BuildSystem::Meson);
+    assert_eq!(report.stages[1].status, StageStatus::Succeeded);
+    assert_eq!(report.stages[2].status, StageStatus::Failed);
+    assert_eq!(report.stages[3].status, StageStatus::NotRun);
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "build\n");
+}

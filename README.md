@@ -8,6 +8,7 @@ A deterministic **configure → build → lint → test** framework for Rust pro
 
 - Detects **BitBake, Cargo, Conan 2, CMake, Meson, Maven, Just, Make and Lean 4 (Lake)** projects.
 - Runs optional setup/configuration, required build, optional lint and optional tests.
+- Automatically runs commands inside a Pixi workspace when detected, independently of the build system.
 - Stops at the first failed stage; records skipped and unexecuted stages.
 - Supports **automatic**, **forced** and **disabled** configuration.
 - Supports **manual configure-only execution**, forwarding arguments to the underlying build system.
@@ -66,7 +67,7 @@ A failure stops subsequent stages. Missing optional commands are reported as `sk
 | Conan 2 | `conanfile.py` or `conanfile.txt` | `conan install` | `conan build` (Python recipe only) | — | — |
 | Cargo | `Cargo.toml` | — | `cargo build` | `cargo clippy` | `cargo test` |
 | CMake | `CMakeLists.txt` | `cmake -S … -B … -G Ninja` | `cmake --build` | — | `ctest` |
-| Meson | `meson.build` | `meson setup` | `meson compile` | — | `meson test` |
+| Meson | `meson.build` | `meson setup` | `meson compile` | Optional `lint` target | `meson test --no-rebuild` |
 | Lean 4 (Lake) | `lakefile.lean` or `lakefile.toml` | — | `lake build` | — | — |
 | Maven | `pom.xml` | — | `mvn -DskipTests package` | — | `mvn test` |
 | Just | `Justfile` | — | `just build` | — | — |
@@ -75,6 +76,64 @@ A failure stops subsequent stages. Missing optional commands are reported as `sk
 When multiple project files exist, detection prefers **BitBake → Cargo → Lake → Conan → Meson → CMake → Maven → Just → Make**. Use `--system` to override this order.
 
 The default output directory is `build` for Conan, CMake, Meson and Make, and `target` for Cargo, Just and Maven; Lean uses `.lake/build`. Override it with `--target DIR`. Relative target paths are resolved under the project directory. BitBake uses its initialized build directory instead.
+
+## Meson lint and tests
+
+After the build, the wrapper reads Meson's configured target introspection
+(`meson-info/intro-targets.json`). If a target named `lint` exists it runs
+`meson compile -C <build-dir> lint` in the lint stage; otherwise lint is
+skipped. A missing or unreadable introspection file is an error, not a
+silent skip. Define lint as a non-default `run_target('lint', ...)` without
+dependencies on always-stale build targets. A failing lint stops the pipeline.
+Tests run with `--no-rebuild --print-errorlogs`; the normal build must produce
+the test prerequisites. Custom command profiles can override these defaults.
+
+## Pixi execution environment
+
+Pixi is an environment provider, not a build system. A project with both
+`meson.build` and `pixi.toml`, for example, still uses the Meson profile,
+but every configured stage runs under Pixi. You can run `build-wrapper`
+directly from the project directory without first activating Pixi.
+
+The CLI looks in the project directory and its ancestors for the nearest
+`pixi.toml` or `pyproject.toml` containing a Pixi configuration under
+`tool.pixi`. A regular Python manifest alone does not enable Pixi.
+Nested projects inherit the nearest workspace but retain their own working
+directories and target paths. The original build-system precedence and setup
+markers are unchanged.
+
+```sh
+build-wrapper                          # auto-detect build system and Pixi
+build-wrapper --system meson
+build-wrapper --pixi-env dev           # named Pixi environment
+build-wrapper --environment pixi       # require a detected Pixi manifest
+build-wrapper --environment native     # do not invoke Pixi
+build-wrapper -r                       # resolve environment per project
+```
+
+By default the wrapper uses `$HOME/.pixi/bin/pixi` (the standard user
+installation), even when that directory is not on PATH. Set `PIXI_BIN`
+explicitly to override it, for example:
+
+```sh
+PIXI_BIN=/opt/pixi/bin/pixi build-wrapper
+PIXI_BIN=pixi build-wrapper              # explicitly search PATH
+```
+
+An invalid override is not silently replaced by the default. The wrapper uses
+`pixi run --manifest-path <manifest> --executable -- <program> <args...>`
+(tested with Pixi 0.87.0; requires support for `--executable`). Executable
+mode avoids accidentally invoking a same-named Pixi task and preserves literal
+command arguments. Pixi manages activation, dependency installation and
+lockfile updates; no separate shell activation is needed. A missing Pixi
+executable or failed Pixi invocation fails the stage instead of falling back
+to the native environment. The `--environment native` option explicitly
+opts out of wrapping and uses the caller's current environment.
+
+This applies to custom command profiles, configure-only mode, and recursive
+builds as well. The Rust API exposes `ExecutionEnvironment::resolve` and
+`ExecutionEnvironment::wrap` for callers that want the same behavior; existing
+direct use of `BltRunner` stays unchanged.
 
 ## Conan 2 projects
 
@@ -217,6 +276,7 @@ The `--` separates wrapper options from the underlying build-system arguments. `
 ```text
 build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
               [--commands FILE.json] [--setup auto|always|never]
+              [--environment auto|native|pixi] [--pixi-env NAME]
               [--configure-arg ARG] [--configure -- ARGS...]
               [--no-setup] [--recipe RECIPE] [--test-task TASK] [--json]
 ```
@@ -225,6 +285,8 @@ build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
 | --- | --- |
 | `--project DIR` | Project root; defaults to `.` |
 | `--system SYSTEM` | Select `bitbake`, `cargo`, `conan`, `cmake`, `meson`, `maven`, `just`, `make`, `lake` or `lean` |
+| `--environment MODE` | Select `auto` (default), `native`, or require `pixi` |
+| `--pixi-env NAME` | Select a named Pixi environment (requires a Pixi manifest) |
 | `--target DIR` | Override the build/output directory |
 | `--recipe RECIPE` | BitBake recipe or image (repeatable) |
 | `--test-task TASK` | Optional BitBake test task |
@@ -270,7 +332,7 @@ build-wrapper --project . --commands commands.json --configure
 
 `build` is required for a normal BLT run; `setup`, `lint` and `test` are optional. With a custom profile, automatic setup has no configuration marker and therefore executes the configured setup command when present. `--system` and `--target` do not affect custom command profiles.
 
-Commands are executed directly as `program` plus `args`. The process inherits the caller's environment; `env` overrides individual variables. A shell is used only when explicitly requested in the command profile.
+Commands are executed directly as `program` plus `args`. The process inherits the caller's environment; `env` overrides individual variables on the launched process. When Pixi is selected, Pixi then activates its workspace environment. The wrapper does not invoke an implicit shell.
 
 ## Rust library
 
@@ -449,7 +511,7 @@ build-wrapper --recursive /path/to/projects
 build-wrapper -r . --json
 ```
 
-Recursive mode discovers buildable directories (including the root) before execution, using the normal detection precedence. Projects run sequentially in sorted path order with their own default target directories. Directory symlinks and subdirectories named `.git`, `.lake`, `target`, `build`, and `node_modules` are skipped. Failed projects do not prevent subsequent builds. Exit codes: 0 all successful, 1 any failed, 2 discovery/configuration error (including no projects). JSON mode emits a single aggregate object. Recursive mode supports setup options and JSON, but not single-project overrides or configure-only mode.
+Recursive mode discovers buildable directories (including the root) before execution, using the normal detection precedence. Projects run sequentially in sorted path order with their own default target directories. Directory symlinks and subdirectories named `.git`, `.lake`, `.pixi`, `target`, `build`, and `node_modules` are skipped. Failed projects do not prevent subsequent builds. Exit codes: 0 all successful, 1 any failed, 2 discovery/configuration error (including no projects). JSON mode emits a single aggregate object. Recursive mode supports setup and environment options and JSON, but not single-project overrides or configure-only mode.
 
 ## Isolated build directories
 

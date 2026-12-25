@@ -16,7 +16,7 @@ pub enum Stage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StageStatus {
-    /// No command was configured for this stage.
+    /// No command was configured or its optional target is absent.
     Skipped,
     /// A prior stage failed, so this stage was not attempted.
     NotRun,
@@ -34,7 +34,7 @@ pub struct StageResult {
     pub stdout: String,
     pub stderr: String,
     pub duration_ms: u128,
-    /// Failure to start or wait for the process, if applicable.
+    /// Failure to resolve a conditional command, start or wait for the process.
     pub error: Option<String>,
 }
 

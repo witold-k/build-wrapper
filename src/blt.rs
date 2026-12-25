@@ -6,6 +6,7 @@ use crate::process;
 use crate::result::{RunReport, Stage, StageResult, StageStatus};
 use std::error::Error;
 use std::fmt;
+use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -116,24 +117,68 @@ impl BltRunner {
                     error: None,
                 }
             } else if let Some(command) = command {
-                before_stage(stage);
-                self.execute_stage(stage, command)
-            } else {
-                StageResult {
-                    stage,
-                    status: StageStatus::Skipped,
-                    command: None,
-                    exit_code: None,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    duration_ms: 0,
-                    error: None,
+                let enabled = self.command_enabled(command).and_then(|enabled| {
+                    if stage == Stage::Build && !enabled {
+                        Err("required build target is absent".to_owned())
+                    } else {
+                        Ok(enabled)
+                    }
+                });
+                match enabled {
+                    Ok(true) => {
+                        before_stage(stage);
+                        self.execute_stage(stage, command)
+                    }
+                    Ok(false) => Self::skipped(stage),
+                    Err(error) => StageResult {
+                        stage,
+                        status: StageStatus::Failed,
+                        command: Some(command.clone()),
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        duration_ms: 0,
+                        error: Some(error),
+                    },
                 }
+            } else {
+                Self::skipped(stage)
             };
             failed |= result.status == StageStatus::Failed;
             results.push(result);
         }
         Ok(RunReport { stages: results })
+    }
+
+    fn skipped(stage: Stage) -> StageResult {
+        StageResult {
+            stage,
+            status: StageStatus::Skipped,
+            command: None,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            duration_ms: 0,
+            error: None,
+        }
+    }
+
+    fn command_enabled(&self, cmd: &CommandSpec) -> Result<bool, String> {
+        let Some(condition) = &cmd.when_meson_target else {
+            return Ok(true);
+        };
+        // Read after build, not during profile resolution: configuration may
+        // have just been created or regenerated, or options may have changed.
+        let path = self.project_dir.join(&condition.introspection);
+        let contents = fs::read(&path)
+            .map_err(|err| format!("cannot read Meson targets {}: {err}", path.display()))?;
+        #[derive(serde::Deserialize)]
+        struct Target {
+            name: String,
+        }
+        let targets: Vec<Target> = serde_json::from_slice(&contents)
+            .map_err(|err| format!("invalid Meson targets {}: {err}", path.display()))?;
+        Ok(targets.iter().any(|target| target.name == condition.name))
     }
 
     fn execute_stage(&self, stage: Stage, cmd: &CommandSpec) -> StageResult {

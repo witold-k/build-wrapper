@@ -3,6 +3,14 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+/// Run a command only if Meson's configured project exposes this target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MesonTarget {
+    pub introspection: PathBuf,
+    pub name: String,
+}
 
 /// Executable and arguments. Never interpreted by a shell.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -12,6 +20,8 @@ pub struct CommandSpec {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_meson_target: Option<MesonTarget>,
 }
 
 impl CommandSpec {
@@ -20,6 +30,7 @@ impl CommandSpec {
             program: program.into(),
             args: Vec::new(),
             env: BTreeMap::new(),
+            when_meson_target: None,
         }
     }
 

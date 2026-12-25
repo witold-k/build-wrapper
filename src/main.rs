@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use build_wrapper::{BltRunner, BuildCommands, BuildConfig, BuildSystem, SetupMode, StageStatus};
+use build_wrapper::{BltRunner, BuildCommands, BuildConfig, BuildSystem, EnvironmentMode, ExecutionEnvironment, SetupMode, StageStatus};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,12 @@ OPTIONS:
     --system SYSTEM
         Override automatic build-system detection.
         Supported: bitbake, cargo, cmake, conan, just, lake, lean, make, maven, meson.
+
+    --environment MODE
+        Execution environment: auto (default), native, or pixi.
+
+    --pixi-env NAME
+        Select a named Pixi environment; requires a Pixi manifest.
 
     -i, --isolated
         Use $HOME/.products/<project path relative to HOME>.
@@ -67,9 +73,9 @@ OPTIONS:
         Recursive mode emits one aggregate report.
 
 RECURSIVE MODE:
-    Supports --isolated, --setup, --no-setup and --json.
+    Supports --isolated, --setup, --no-setup, --environment, --pixi-env and --json.
     Single-project overrides and --configure are not supported.
-    Skips .products, .git, .lake, target, build, node_modules and directory symlinks.
+    Skips .products, .git, .lake, .pixi, target, build, node_modules and directory symlinks.
 
 EXAMPLES:
     build-wrapper
@@ -98,6 +104,8 @@ fn run() -> Result<bool, String> {
     let mut target = None;
     let mut command_file = None;
     let mut setup_mode = SetupMode::Auto;
+    let mut environment_mode = EnvironmentMode::Auto;
+    let mut pixi_env = None;
     let mut config_args = Vec::new();
     let mut build_targets = Vec::new();
     let mut test_task = None;
@@ -127,6 +135,13 @@ fn run() -> Result<bool, String> {
             "--system" => system_name = Some(take_value(&mut args, &arg)?),
             "--target" => target = Some(PathBuf::from(take_value(&mut args, &arg)?)),
             "--commands" => command_file = Some(PathBuf::from(take_value(&mut args, &arg)?)),
+            "--environment" => environment_mode = match take_value(&mut args, &arg)?.as_str() {
+                "auto" => EnvironmentMode::Auto,
+                "native" => EnvironmentMode::Native,
+                "pixi" => EnvironmentMode::Pixi,
+                value => return Err(format!("invalid environment mode: {value}")),
+            },
+            "--pixi-env" => pixi_env = Some(take_value(&mut args, &arg)?),
             "--no-setup" => setup_mode = SetupMode::Never,
             "--setup" => setup_mode = match take_value(&mut args, &arg)?.as_str() {
                 "auto" => SetupMode::Auto,
@@ -153,14 +168,17 @@ fn run() -> Result<bool, String> {
     if isolated && (target.is_some() || command_file.is_some()) {
         return Err("--isolated conflicts with --target and --commands".to_owned());
     }
+    if environment_mode == EnvironmentMode::Native && pixi_env.is_some() {
+        return Err("--pixi-env conflicts with --environment native".into());
+    }
     if let Some(root) = recursive {
         if project_explicit || system_name.is_some() || target.is_some()
             || command_file.is_some() || configure_only || !config_args.is_empty()
             || !build_targets.is_empty() || test_task.is_some()
         {
-            return Err("--recursive supports automatic detection, --isolated, --setup and --json only".to_owned());
+            return Err("--recursive supports automatic detection, --isolated, --setup, --environment, --pixi-env and --json only".to_owned());
         }
-        return run_recursive(&root, setup_mode, json, isolated);
+        return run_recursive(&root, setup_mode, json, isolated, environment_mode, pixi_env.as_deref());
     }
     project = project.canonicalize()
         .map_err(|e| format!("invalid project directory {}: {e}", project.display()))?;
@@ -168,6 +186,7 @@ fn run() -> Result<bool, String> {
         return Err("--configure conflicts with --setup never".to_owned());
     }
     let mut setup_marker = None;
+    let mut detected_system = None;
     let commands: BuildCommands = if let Some(config_path) = command_file {
         if !config_args.is_empty() {
             return Err("--configure-arg cannot be combined with --commands".to_owned());
@@ -186,6 +205,7 @@ fn run() -> Result<bool, String> {
             None => BuildSystem::detect(&project)
                 .ok_or("cannot detect build system; use --system or --commands")?,
         };
+        detected_system = Some(system);
         if system == BuildSystem::Bitbake && target.is_some() {
             return Err("BitBake uses its initialized build directory; use --project instead of --target".to_owned());
         }
@@ -200,11 +220,20 @@ fn run() -> Result<bool, String> {
         config.test_task = test_task;
         system.commands_with_config(&config)?
     };
+    let environment = ExecutionEnvironment::resolve(&project, environment_mode, pixi_env.as_deref())?;
+    let commands = environment.wrap(commands)?;
+    if !json && !configure_only {
+        match detected_system {
+            Some(system) => println!("## [BLT] Build system: {system:?}"),
+            None => println!("## [BLT] Build system: Custom"),
+        }
+        println!("## [BLT] Environment: {environment}");
+    }
     if configure_only {
         let setup = commands.setup.as_ref()
             .ok_or("--configure requires a configured setup command")?;
         let output = build_wrapper::process::execute(setup, &project)
-            .map_err(|err| format!("cannot launch configure command: {err}"))?;
+            .map_err(|err| format!("cannot launch configure command {:?} {:?} in {}: {err}", setup.program, setup.args, project.display()))?;
         if json {
             let report = serde_json::json!({
                 "command": setup,
@@ -228,12 +257,12 @@ fn run() -> Result<bool, String> {
     if json {
         println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
     } else {
-        print_report(&report);
+        print_report(&report, &project);
     }
     Ok(report.succeeded())
 }
 
-fn print_report(report: &build_wrapper::result::RunReport) {
+fn print_report(report: &build_wrapper::result::RunReport, project: &Path) {
     for result in &report.stages {
         println!("## [BLT] {:?}: {:?}", result.stage, result.status);
         if !result.stdout.is_empty() {
@@ -248,6 +277,10 @@ fn print_report(report: &build_wrapper::result::RunReport) {
             eprintln!("process error: {err}");
         }
         if result.status == StageStatus::Failed {
+            if let Some(command) = &result.command {
+                eprintln!("command: {:?} {:?}", command.program, command.args);
+                eprintln!("working directory: {}", project.display());
+            }
             eprintln!("failed: {:?} (exit {:?})", result.stage, result.exit_code);
         }
     }
@@ -302,7 +335,7 @@ fn discover(root: &Path) -> Result<Vec<(PathBuf, BuildSystem)>, String> {
                 continue;
             }
             let name = entry.file_name();
-            if matches!(name.to_str(), Some(".products" | ".git" | ".lake" | "target" | "build" | "node_modules")) {
+            if matches!(name.to_str(), Some(".products" | ".git" | ".lake" | ".pixi" | "target" | "build" | "node_modules")) {
                 continue;
             }
             pending.push(entry.path());
@@ -312,7 +345,7 @@ fn discover(root: &Path) -> Result<Vec<(PathBuf, BuildSystem)>, String> {
     Ok(projects)
 }
 
-fn run_recursive(root: &Path, setup_mode: SetupMode, json: bool, isolated: bool) -> Result<bool, String> {
+fn run_recursive(root: &Path, setup_mode: SetupMode, json: bool, isolated: bool, environment_mode: EnvironmentMode, pixi_env: Option<&str>) -> Result<bool, String> {
     let projects = discover(root)?;
     if projects.is_empty() {
         return Err(format!("no buildable projects found in {}", root.display()));
@@ -336,7 +369,26 @@ fn run_recursive(root: &Path, setup_mode: SetupMode, json: bool, isolated: bool)
                 continue;
             }
         };
-        let mut runner = BltRunner::new(&project, system.commands(&project, &target));
+        let commands = ExecutionEnvironment::resolve(&project, environment_mode, pixi_env)
+            .and_then(|environment| {
+                if !json {
+                    println!("## [BLT] Environment: {environment}");
+                }
+                environment.wrap(system.commands(&project, &target))
+            });
+        let commands = match commands {
+            Ok(commands) => commands,
+            Err(err) => {
+                failed += 1;
+                if json {
+                    reports.push(serde_json::json!({"project": project, "system": system, "success": false, "error": err}));
+                } else {
+                    eprintln!("{}: {err}", project.display());
+                }
+                continue;
+            }
+        };
+        let mut runner = BltRunner::new(&project, commands);
         runner.setup_mode = setup_mode;
         runner.setup_marker = system.setup_marker(&project, &target);
         match runner.run() {
@@ -346,7 +398,7 @@ fn run_recursive(root: &Path, setup_mode: SetupMode, json: bool, isolated: bool)
                 if json {
                     reports.push(serde_json::json!({"project": project, "system": system, "success": success, "report": report}));
                 } else {
-                    print_report(&report);
+                    print_report(&report, &project);
                 }
             }
             Err(err) => {

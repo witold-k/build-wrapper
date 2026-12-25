@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use crate::command::{BuildCommands, CommandSpec};
+use crate::command::{BuildCommands, CommandSpec, MesonTarget};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -217,10 +217,17 @@ impl BuildSystem {
                 build: Some(CommandSpec::new("meson").args([
                     "compile".to_owned(), "-C".to_owned(), t.clone(),
                 ])),
+                lint: Some(CommandSpec {
+                    when_meson_target: Some(MesonTarget {
+                        introspection: target.join("meson-info/intro-targets.json"),
+                        name: "lint".to_owned(),
+                    }),
+                    ..CommandSpec::new("meson").args(["compile", "-C", &t, "lint"])
+                }),
                 test: Some(CommandSpec::new("meson").args([
                     "test".to_owned(), "-C".to_owned(), t,
+                    "--no-rebuild".to_owned(), "--print-errorlogs".to_owned(),
                 ])),
-                ..Default::default()
             },
             Self::Lake => BuildCommands {
                 build: Some(CommandSpec::new("lake").args(["build"])),
