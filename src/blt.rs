@@ -8,7 +8,6 @@ use std::error::Error;
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Instant;
 
 #[derive(Debug)]
 pub enum BuildError {
@@ -73,7 +72,27 @@ impl BltRunner {
     /// This is useful for CLI progress messages and external orchestration.
     pub fn run_with_observer(
         &self,
+        before_stage: impl FnMut(Stage),
+    ) -> Result<RunReport, BuildError> {
+        self.run_internal(false, before_stage, |_| {})
+    }
+
+    /// Execute with inherited stdin/stdout/stderr. Observers receive stage
+    /// starts and results immediately, including skipped and not-run results.
+    /// Returned stage stdout/stderr are empty; use run() to capture output.
+    pub fn run_live_with_observers(
+        &self,
+        before_stage: impl FnMut(Stage),
+        after_stage: impl FnMut(&StageResult),
+    ) -> Result<RunReport, BuildError> {
+        self.run_internal(true, before_stage, after_stage)
+    }
+
+    fn run_internal(
+        &self,
+        live: bool,
         mut before_stage: impl FnMut(Stage),
+        mut after_stage: impl FnMut(&StageResult),
     ) -> Result<RunReport, BuildError> {
         if self.commands.build.is_none() {
             return Err(BuildError::MissingBuildCommand);
@@ -127,7 +146,7 @@ impl BltRunner {
                 match enabled {
                     Ok(true) => {
                         before_stage(stage);
-                        self.execute_stage(stage, command)
+                        process::execute_stage(stage, command, &self.project_dir, live)
                     }
                     Ok(false) => Self::skipped(stage),
                     Err(error) => StageResult {
@@ -145,6 +164,7 @@ impl BltRunner {
                 Self::skipped(stage)
             };
             failed |= result.status == StageStatus::Failed;
+            after_stage(&result);
             results.push(result);
         }
         Ok(RunReport { stages: results })
@@ -179,37 +199,5 @@ impl BltRunner {
         let targets: Vec<Target> = serde_json::from_slice(&contents)
             .map_err(|err| format!("invalid Meson targets {}: {err}", path.display()))?;
         Ok(targets.iter().any(|target| target.name == condition.name))
-    }
-
-    fn execute_stage(&self, stage: Stage, cmd: &CommandSpec) -> StageResult {
-        let start = Instant::now();
-        let output = process::execute(cmd, &self.project_dir);
-        let duration_ms = start.elapsed().as_millis();
-        match output {
-            Ok(output) => StageResult {
-                stage,
-                status: if output.status.success() {
-                    StageStatus::Succeeded
-                } else {
-                    StageStatus::Failed
-                },
-                command: Some(cmd.clone()),
-                exit_code: output.status.code(),
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                duration_ms,
-                error: None,
-            },
-            Err(err) => StageResult {
-                stage,
-                status: StageStatus::Failed,
-                command: Some(cmd.clone()),
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                duration_ms,
-                error: Some(err.to_string()),
-            },
-        }
     }
 }

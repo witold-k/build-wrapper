@@ -35,8 +35,7 @@ lint:
 
 install:
     cargo build --release
-    mkdir -p "$HOME/bin"
-    cp "{{target_dir}}/release/build-wrapper" "$HOME/bin/build-wrapper"
+    cargo install --path .
 
 run *args:
     cargo run -- {{args}}

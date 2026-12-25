@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use build_wrapper::{BltRunner, BuildCommands, BuildConfig, BuildSystem, EnvironmentMode, ExecutionEnvironment, SetupMode, StageStatus};
+use build_wrapper::{BltRunner, BuildCommands, BuildConfig, BuildSystem, EnvironmentMode, ExecutionEnvironment, SetupMode, Stage, StageResult, StageStatus, VcSystem, RunReport};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,13 @@ OPTIONS:
     --system SYSTEM
         Override automatic build-system detection.
         Supported: bitbake, cargo, cmake, conan, just, lake, lean, make, maven, meson.
+
+    --update [REMOTE]
+        Update the current working copy before setup/build/lint/test.
+        Uses its native VC executable; optional remote overrides the default.
+
+    --vc-system SYSTEM
+        Override VC detection for --update: git, svn, mercurial, bazaar, pijul.
 
     --environment MODE
         Execution environment: auto (default), native, or pixi.
@@ -80,6 +87,7 @@ RECURSIVE MODE:
 EXAMPLES:
     build-wrapper
     build-wrapper --project ./my-project
+    build-wrapper --update github
     build-wrapper --system cmake --setup always
     build-wrapper --configure -- -DCMAKE_BUILD_TYPE=Release
     build-wrapper -r
@@ -101,6 +109,8 @@ fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Str
 fn run() -> Result<bool, String> {
     let mut project = PathBuf::from(".");
     let mut system_name = None;
+    let mut vc_system_name = None;
+    let mut update: Option<Option<String>> = None;
     let mut target = None;
     let mut command_file = None;
     let mut setup_mode = SetupMode::Auto;
@@ -133,6 +143,23 @@ fn run() -> Result<bool, String> {
             }
             "-i" | "--isolated" => isolated = true,
             "--system" => system_name = Some(take_value(&mut args, &arg)?),
+            "--vc-system" => vc_system_name = Some(take_value(&mut args, &arg)?),
+            "--update" => {
+                if update.is_some() {
+                    return Err("duplicate --update option".into());
+                }
+                update = Some(if args.peek().is_some_and(|s| !s.starts_with('-')) {
+                    args.next()
+                } else {
+                    None
+                });
+            }
+            flag if flag.starts_with("--update=") => {
+                if update.is_some() {
+                    return Err("duplicate --update option".into());
+                }
+                update = Some(Some(flag["--update=".len()..].to_owned()));
+            }
             "--target" => target = Some(PathBuf::from(take_value(&mut args, &arg)?)),
             "--commands" => command_file = Some(PathBuf::from(take_value(&mut args, &arg)?)),
             "--environment" => environment_mode = match take_value(&mut args, &arg)?.as_str() {
@@ -171,6 +198,12 @@ fn run() -> Result<bool, String> {
     if environment_mode == EnvironmentMode::Native && pixi_env.is_some() {
         return Err("--pixi-env conflicts with --environment native".into());
     }
+    if update.is_none() && vc_system_name.is_some() {
+        return Err("--vc-system requires --update".into());
+    }
+    if update.is_some() && (configure_only || recursive.is_some()) {
+        return Err("--update runs the full build pipeline and cannot be combined with --configure or --recursive".into());
+    }
     if let Some(root) = recursive {
         if project_explicit || system_name.is_some() || target.is_some()
             || command_file.is_some() || configure_only || !config_args.is_empty()
@@ -185,15 +218,68 @@ fn run() -> Result<bool, String> {
     if configure_only && setup_mode == SetupMode::Never {
         return Err("--configure conflicts with --setup never".to_owned());
     }
+    // Validate incompatible command-line options before mutating a working copy.
+    if command_file.is_some() {
+        if !config_args.is_empty() {
+            return Err("--configure-arg cannot be combined with --commands".into());
+        }
+        if !build_targets.is_empty() || test_task.is_some() {
+            return Err("--recipe and --test-task cannot be combined with --commands".into());
+        }
+    }
+    if let Some(name) = system_name.as_deref()
+        && BuildSystem::parse(name).is_none()
+    {
+        return Err(format!("unsupported build system: {name}"));
+    }
+
+    // Update before discovering the build system, setup marker or Pixi
+    // environment: the pull may change any of those project inputs.
+    let mut update_result = None;
+    if let Some(remote) = update {
+        let vc = match vc_system_name.as_deref() {
+            Some(name) => VcSystem::parse(name)
+                .ok_or_else(|| format!("unsupported version control system: {name}"))?,
+            None => VcSystem::detect(&project)
+                .ok_or("cannot detect version control system; use --vc-system with --update")?,
+        };
+        if !json {
+            eprintln!("## [BLT] Version control: {vc:?}");
+            eprintln!("## [BLT] Update: Running");
+        }
+        let result = vc.update(&project, remote.as_deref(), !json);
+        if !json {
+            print_stage_result(&result, &project);
+        }
+        if !result.succeeded() {
+            let mut report = RunReport { stages: vec![result] };
+            for stage in [Stage::Setup, Stage::Build, Stage::Lint, Stage::Test] {
+                let result = StageResult {
+                    stage,
+                    status: StageStatus::NotRun,
+                    command: None,
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: 0,
+                    error: None,
+                };
+                if !json {
+                    print_stage_result(&result, &project);
+                }
+                report.stages.push(result);
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+            }
+            return Ok(false);
+        }
+        update_result = Some(result);
+    }
+    let environment = ExecutionEnvironment::resolve(&project, environment_mode, pixi_env.as_deref())?;
     let mut setup_marker = None;
     let mut detected_system = None;
     let commands: BuildCommands = if let Some(config_path) = command_file {
-        if !config_args.is_empty() {
-            return Err("--configure-arg cannot be combined with --commands".to_owned());
-        }
-        if !build_targets.is_empty() || test_task.is_some() {
-            return Err("--recipe and --test-task cannot be combined with --commands".to_owned());
-        }
         let contents = fs::read_to_string(&config_path)
             .map_err(|e| format!("cannot read {}: {e}", config_path.display()))?;
         serde_json::from_str(&contents)
@@ -212,7 +298,7 @@ fn run() -> Result<bool, String> {
         if system == BuildSystem::Conan && !configure_only && !project.join("conanfile.py").is_file() {
             return Err("Conan builds require conanfile.py; for conanfile.txt use --configure or provide a native build via --commands".to_owned());
         }
-        let target = select_target(&project, system, target, isolated)?;
+        let target = select_target(&project, system, target, isolated, &environment)?;
         setup_marker = system.setup_marker(&project, &target);
         let mut config = BuildConfig::new(&project, target);
         config.setup_args = config_args;
@@ -220,73 +306,78 @@ fn run() -> Result<bool, String> {
         config.test_task = test_task;
         system.commands_with_config(&config)?
     };
-    let environment = ExecutionEnvironment::resolve(&project, environment_mode, pixi_env.as_deref())?;
     let commands = environment.wrap(commands)?;
     if !json && !configure_only {
         match detected_system {
-            Some(system) => println!("## [BLT] Build system: {system:?}"),
-            None => println!("## [BLT] Build system: Custom"),
+            Some(system) => eprintln!("## [BLT] Build system: {system:?}"),
+            None => eprintln!("## [BLT] Build system: Custom"),
         }
-        println!("## [BLT] Environment: {environment}");
+        eprintln!("## [BLT] Environment: {environment}");
     }
     if configure_only {
         let setup = commands.setup.as_ref()
             .ok_or("--configure requires a configured setup command")?;
-        let output = build_wrapper::process::execute(setup, &project)
-            .map_err(|err| format!("cannot launch configure command {:?} {:?} in {}: {err}", setup.program, setup.args, project.display()))?;
-        if json {
-            let report = serde_json::json!({
-                "command": setup,
-                "exit_code": output.status.code(),
-                "success": output.status.success(),
-                "stdout": String::from_utf8_lossy(&output.stdout),
-                "stderr": String::from_utf8_lossy(&output.stderr),
-            });
-            println!("{}", serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?);
-        } else {
-            use std::io::Write;
-            std::io::stdout().write_all(&output.stdout).map_err(|err| err.to_string())?;
-            std::io::stderr().write_all(&output.stderr).map_err(|err| err.to_string())?;
+        let launch_error = |err| format!("cannot launch configure command {:?} {:?} in {}: {err}", setup.program, setup.args, project.display());
+        if !json {
+            let status = build_wrapper::process::execute_inherited(setup, &project)
+                .map_err(launch_error)?;
+            return Ok(status.success());
         }
+        let output = build_wrapper::process::execute(setup, &project)
+            .map_err(launch_error)?;
+        let report = serde_json::json!({
+            "command": setup,
+            "exit_code": output.status.code(),
+            "success": output.status.success(),
+            "stdout": String::from_utf8_lossy(&output.stdout),
+            "stderr": String::from_utf8_lossy(&output.stderr),
+        });
+        println!("{}", serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?);
         return Ok(output.status.success());
     }
     let mut runner = BltRunner::new(&project, commands);
     runner.setup_mode = setup_mode;
     runner.setup_marker = setup_marker;
-    let report = runner.run().map_err(|e| e.to_string())?;
+    let mut report = run_pipeline(&runner, &project, json).map_err(|e| e.to_string())?;
+    if let Some(result) = update_result {
+        report.stages.insert(0, result);
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
-    } else {
-        print_report(&report, &project);
     }
     Ok(report.succeeded())
 }
 
-fn print_report(report: &build_wrapper::result::RunReport, project: &Path) {
-    for result in &report.stages {
-        println!("## [BLT] {:?}: {:?}", result.stage, result.status);
-        if !result.stdout.is_empty() {
-            print!("{}", result.stdout);
-            if !result.stdout.ends_with('\n') { println!(); }
-        }
-        if !result.stderr.is_empty() {
-            eprint!("{}", result.stderr);
-            if !result.stderr.ends_with('\n') { eprintln!(); }
-        }
-        if let Some(err) = &result.error {
-            eprintln!("process error: {err}");
-        }
-        if result.status == StageStatus::Failed {
-            if let Some(command) = &result.command {
-                eprintln!("command: {:?} {:?}", command.program, command.args);
-                eprintln!("working directory: {}", project.display());
-            }
-            eprintln!("failed: {:?} (exit {:?})", result.stage, result.exit_code);
-        }
+fn run_pipeline(
+    runner: &BltRunner,
+    project: &Path,
+    json: bool,
+) -> Result<build_wrapper::RunReport, build_wrapper::BuildError> {
+    if json {
+        runner.run()
+    } else {
+        runner.run_live_with_observers(
+            |stage| eprintln!("## [BLT] {stage:?}: Running"),
+            |result| print_stage_result(result, project),
+        )
     }
 }
 
-fn select_target(project: &Path, system: BuildSystem, explicit: Option<PathBuf>, isolated: bool) -> Result<PathBuf, String> {
+fn print_stage_result(result: &build_wrapper::StageResult, project: &Path) {
+    eprintln!("## [BLT] {:?}: {:?}", result.stage, result.status);
+    if let Some(err) = &result.error {
+        eprintln!("process error: {err}");
+    }
+    if result.status == StageStatus::Failed {
+        if let Some(command) = &result.command {
+            eprintln!("command: {:?} {:?}", command.program, command.args);
+            eprintln!("working directory: {}", project.display());
+        }
+        eprintln!("failed: {:?} (exit {:?})", result.stage, result.exit_code);
+    }
+}
+
+fn select_target(project: &Path, system: BuildSystem, explicit: Option<PathBuf>, isolated: bool, environment: &ExecutionEnvironment) -> Result<PathBuf, String> {
     if let Some(target) = explicit {
         return Ok(target);
     }
@@ -309,7 +400,7 @@ fn select_target(project: &Path, system: BuildSystem, explicit: Option<PathBuf>,
     if isolated {
         return Err("isolated builds require a source directory below HOME, outside .products".to_owned());
     }
-    Ok(system.default_target_dir(project))
+    system.resolve_default_target_dir(project, environment)
 }
 
 fn discover(root: &Path) -> Result<Vec<(PathBuf, BuildSystem)>, String> {
@@ -335,7 +426,7 @@ fn discover(root: &Path) -> Result<Vec<(PathBuf, BuildSystem)>, String> {
                 continue;
             }
             let name = entry.file_name();
-            if matches!(name.to_str(), Some(".products" | ".git" | ".lake" | ".pixi" | "target" | "build" | "node_modules")) {
+            if matches!(name.to_str(), Some(".products" | ".git" | ".svn" | ".hg" | ".bzr" | ".pijul" | ".lake" | ".pixi" | "target" | "build" | "node_modules")) {
                 continue;
             }
             pending.push(entry.path());
@@ -355,29 +446,19 @@ fn run_recursive(root: &Path, setup_mode: SetupMode, json: bool, isolated: bool,
     let total = projects.len();
     for (index, (project, system)) in projects.into_iter().enumerate() {
         if !json {
-            println!("## [recursive {}/{}] {} ({:?})", index + 1, total, project.display(), system);
+            eprintln!("## [recursive {}/{}] {} ({:?})", index + 1, total, project.display(), system);
         }
-        let target = match select_target(&project, system, None, isolated) {
-            Ok(target) => target,
-            Err(err) => {
-                failed += 1;
-                if json {
-                    reports.push(serde_json::json!({"project": project, "system": system, "success": false, "error": err}));
-                } else {
-                    eprintln!("{}: {err}", project.display());
-                }
-                continue;
-            }
-        };
-        let commands = ExecutionEnvironment::resolve(&project, environment_mode, pixi_env)
+        let prepared = ExecutionEnvironment::resolve(&project, environment_mode, pixi_env)
             .and_then(|environment| {
                 if !json {
-                    println!("## [BLT] Environment: {environment}");
+                    eprintln!("## [BLT] Environment: {environment}");
                 }
-                environment.wrap(system.commands(&project, &target))
+                let target = select_target(&project, system, None, isolated, &environment)?;
+                let commands = environment.wrap(system.commands(&project, &target))?;
+                Ok((target, commands))
             });
-        let commands = match commands {
-            Ok(commands) => commands,
+        let (target, commands) = match prepared {
+            Ok(prepared) => prepared,
             Err(err) => {
                 failed += 1;
                 if json {
@@ -391,14 +472,12 @@ fn run_recursive(root: &Path, setup_mode: SetupMode, json: bool, isolated: bool,
         let mut runner = BltRunner::new(&project, commands);
         runner.setup_mode = setup_mode;
         runner.setup_marker = system.setup_marker(&project, &target);
-        match runner.run() {
+        match run_pipeline(&runner, &project, json) {
             Ok(report) => {
                 let success = report.succeeded();
                 if !success { failed += 1; }
                 if json {
                     reports.push(serde_json::json!({"project": project, "system": system, "success": success, "report": report}));
-                } else {
-                    print_report(&report, &project);
                 }
             }
             Err(err) => {
@@ -416,7 +495,7 @@ fn run_recursive(root: &Path, setup_mode: SetupMode, json: bool, isolated: bool,
             "projects": reports, "total": total, "failed": failed, "success": failed == 0
         })).map_err(|e| e.to_string())?);
     } else {
-        println!("## [recursive] {} succeeded, {} failed", total - failed, failed);
+        eprintln!("## [recursive] {} succeeded, {} failed", total - failed, failed);
     }
     Ok(failed == 0)
 }
@@ -439,18 +518,18 @@ mod isolated_tests {
     #[test]
     fn explicit_target_takes_precedence() {
         let target = PathBuf::from("custom");
-        assert_eq!(select_target(Path::new("/"), BuildSystem::Cargo, Some(target.clone()), false).unwrap(), target);
+        assert_eq!(select_target(Path::new("/"), BuildSystem::Cargo, Some(target.clone()), false, &ExecutionEnvironment::Native).unwrap(), target);
     }
 
     #[test]
     fn unsupported_isolation_is_rejected() {
-        assert!(select_target(Path::new("/"), BuildSystem::Make, None, true).is_err());
+        assert!(select_target(Path::new("/"), BuildSystem::Make, None, true, &ExecutionEnvironment::Native).is_err());
     }
 
     #[test]
     fn outside_home_uses_default_or_rejects_isolation() {
-        assert_eq!(select_target(Path::new("/"), BuildSystem::Cargo, None, false).unwrap(), PathBuf::from("target"));
-        assert!(select_target(Path::new("/"), BuildSystem::Cargo, None, true).is_err());
+        assert_eq!(select_target(Path::new("/"), BuildSystem::Cmake, None, false, &ExecutionEnvironment::Native).unwrap(), PathBuf::from("build"));
+        assert!(select_target(Path::new("/"), BuildSystem::Cargo, None, true, &ExecutionEnvironment::Native).is_err());
     }
 
     #[test]
@@ -459,10 +538,10 @@ mod isolated_tests {
         let relative = PathBuf::from(format!("build-wrapper-isolation-test-{}", std::process::id())).join("nested/project");
         let project = home.join(&relative);
         let product = home.join(".products").join(&relative);
-        assert_eq!(select_target(&project, BuildSystem::Cargo, None, true).unwrap(), product);
-        assert_eq!(select_target(&project, BuildSystem::Cargo, None, false).unwrap(), PathBuf::from("target"));
+        assert_eq!(select_target(&project, BuildSystem::Cargo, None, true, &ExecutionEnvironment::Native).unwrap(), product);
+        assert_eq!(select_target(&project, BuildSystem::Cmake, None, false, &ExecutionEnvironment::Native).unwrap(), PathBuf::from("build"));
         fs::create_dir_all(&product).unwrap();
-        let actual = select_target(&project, BuildSystem::Cargo, None, false);
+        let actual = select_target(&project, BuildSystem::Cargo, None, false, &ExecutionEnvironment::Native);
         fs::remove_dir_all(home.join(".products").join(relative.components().next().unwrap().as_os_str())).unwrap();
         assert_eq!(actual.unwrap(), product);
     }

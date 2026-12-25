@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Witold Kaminski
 
 use crate::command::{BuildCommands, CommandSpec, MesonTarget};
+use crate::{ExecutionEnvironment, process};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -89,9 +90,55 @@ impl BuildSystem {
         dir.join("conf/bblayers.conf").is_file() && dir.join("conf/local.conf").is_file()
     }
 
-    /// Return the conventional target directory relative to the project.
-    /// Pass this to commands(), which resolves it against the project root.
-    pub fn default_target_dir(self, _project: &Path) -> PathBuf {
+    /// Resolve the native default target directory, falling back to the
+    /// conventional path for compatibility with existing infallible callers.
+    /// Use resolve_default_target_dir to report metadata errors and to query
+    /// Cargo inside the same environment as the build.
+    pub fn default_target_dir(self, project: &Path) -> PathBuf {
+        self.resolve_default_target_dir(project, &ExecutionEnvironment::Native)
+            .unwrap_or_else(|_| self.conventional_target_dir())
+    }
+
+    /// Resolve Cargo's effective target directory rather than guessing it.
+    /// This respects workspace roots, Cargo configuration and environment
+    /// variables, including those provided by Pixi.
+    pub fn resolve_default_target_dir(
+        self,
+        project: &Path,
+        environment: &ExecutionEnvironment,
+    ) -> Result<PathBuf, String> {
+        if self != Self::Cargo {
+            return Ok(self.conventional_target_dir());
+        }
+        let command = environment.wrap_command(
+            CommandSpec::new("cargo").args(["metadata", "--no-deps", "--format-version=1"]),
+        )?;
+        let output = process::execute(&command, project)
+            .map_err(|error| format!("cannot run cargo metadata in {}: {error}", project.display()))?;
+        if !output.status.success() {
+            return Err(format!(
+                "cargo metadata failed in {} ({}): {}",
+                project.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim_end(),
+            ));
+        }
+        #[derive(Deserialize)]
+        struct Metadata {
+            target_directory: PathBuf,
+        }
+        let metadata: Metadata = serde_json::from_slice(&output.stdout)
+            .map_err(|error| format!("invalid cargo metadata in {}: {error}", project.display()))?;
+        if !metadata.target_directory.is_absolute() {
+            return Err(format!(
+                "cargo metadata returned a non-absolute target_directory in {}",
+                project.display()
+            ));
+        }
+        Ok(metadata.target_directory)
+    }
+
+    fn conventional_target_dir(self) -> PathBuf {
         let relative = match self {
             Self::Cargo | Self::Just | Self::Maven => "target",
             Self::Lake => ".lake/build",

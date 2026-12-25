@@ -247,10 +247,10 @@ mod unix {
             bin.join("pixi").to_str().unwrap()
         )));
         assert!(stderr.contains(component.to_str().unwrap()));
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("Build system: Meson"));
-        assert!(stdout.contains("Setup: Failed"));
-        assert!(stdout.contains("Build: NotRun"));
+        assert!(output.stdout.is_empty());
+        assert!(stderr.contains("Build system: Meson"));
+        assert!(stderr.contains("Setup: Failed"));
+        assert!(stderr.contains("Build: NotRun"));
     }
 
     #[test]

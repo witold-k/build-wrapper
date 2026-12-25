@@ -95,44 +95,49 @@ impl ExecutionEnvironment {
         }
     }
 
+    /// Wrap an individual command, including metadata probes. Use the same
+    /// Pixi executable, manifest, environment and working directory as builds.
+    pub fn wrap_command(&self, mut command: CommandSpec) -> Result<CommandSpec, String> {
+        let Self::Pixi { manifest, name } = self else {
+            return Ok(command);
+        };
+        let manifest = manifest
+            .to_str()
+            .ok_or("Pixi manifest path is not valid UTF-8")?;
+        let program = pixi_binary()?;
+        // Keep invalid empty executables invalid.
+        if command.program.is_empty() {
+            return Ok(command);
+        }
+        let mut wrapped = CommandSpec::new(program).args([
+            "run",
+            "--manifest-path",
+            manifest,
+            "--executable",
+        ]);
+        if let Some(name) = name {
+            wrapped = wrapped.args(["--environment", name]);
+        }
+        wrapped.args.push("--".into());
+        wrapped.args.push(std::mem::take(&mut command.program));
+        wrapped.args.append(&mut command.args);
+        wrapped.env = std::mem::take(&mut command.env);
+        wrapped.when_meson_target = command.when_meson_target.take();
+        Ok(wrapped)
+    }
+
     /// Wrap every configured stage, leaving skipped stages and native commands
     /// unchanged. Pixi's executable mode avoids task-name collisions and
     /// preserves literal arguments and the component's working directory.
     pub fn wrap(&self, mut commands: BuildCommands) -> Result<BuildCommands, String> {
-        if let Self::Pixi { manifest, name } = self {
-            let manifest = manifest
-                .to_str()
-                .ok_or("Pixi manifest path is not valid UTF-8")?;
-            let program = pixi_binary()?;
-            for cmd in [
-                &mut commands.setup,
-                &mut commands.build,
-                &mut commands.lint,
-                &mut commands.test,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                // Keep invalid empty executables invalid, rather than passing
-                // them through as a potentially valid Pixi command.
-                if cmd.program.is_empty() {
-                    continue;
-                }
-                let mut wrapped = CommandSpec::new(&program).args([
-                    "run",
-                    "--manifest-path",
-                    manifest,
-                    "--executable",
-                ]);
-                if let Some(name) = name {
-                    wrapped = wrapped.args(["--environment", name]);
-                }
-                wrapped.args.push("--".into());
-                wrapped.args.push(std::mem::take(&mut cmd.program));
-                wrapped.args.append(&mut cmd.args);
-                wrapped.env = std::mem::take(&mut cmd.env);
-                wrapped.when_meson_target = cmd.when_meson_target.take();
-                *cmd = wrapped;
+        for slot in [
+            &mut commands.setup,
+            &mut commands.build,
+            &mut commands.lint,
+            &mut commands.test,
+        ] {
+            if let Some(command) = slot.take() {
+                *slot = Some(self.wrap_command(command)?);
             }
         }
         Ok(commands)

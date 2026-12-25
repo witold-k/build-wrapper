@@ -10,10 +10,11 @@ A deterministic **configure → build → lint → test** framework for Rust pro
 - Runs optional setup/configuration, required build, optional lint and optional tests.
 - Automatically runs commands inside a Pixi workspace when detected, independently of the build system.
 - Stops at the first failed stage; records skipped and unexecuted stages.
+- Optionally updates Git, Subversion, Mercurial, Bazaar or Pijul working copies before building.
 - Supports **automatic**, **forced** and **disabled** configuration.
 - Supports **manual configure-only execution**, forwarding arguments to the underlying build system.
 - Exposes the same command profiles and execution results through the CLI and Rust API.
-- Captures exit codes, stdout, stderr, execution time and process errors.
+- Streams child stdin/stdout/stderr directly in the normal CLI; captures output for JSON and the library API.
 - Allows custom commands through JSON, including per-command environment variables.
 - Executes commands directly, without an implicit shell.
 
@@ -45,7 +46,13 @@ build-wrapper --project /path/to/project --system cargo
 build-wrapper --project /path/to/lean-project --system lean
 ```
 
-Request structured output:
+In normal CLI mode, child processes inherit stdin, stdout and stderr directly.
+Output is visible as the tool emits it, without buffering, reformatting or
+replaying by the wrapper. Wrapper progress and status messages go to stderr,
+so stdout contains only the tools' stdout. This also applies to configure-only
+and recursive execution. Tools may still implement their own buffering.
+
+Request structured output (captured stdout/stderr, no live tool output):
 
 ```sh
 build-wrapper --project . --json
@@ -58,6 +65,48 @@ SETUP (optional) → BUILD (required) → LINT (optional) → TEST (optional)
 ```
 
 A failure stops subsequent stages. Missing optional commands are reported as `skipped`; stages not reached because of a failure are `not_run`.
+
+## Version-control updates
+
+Updates are opt-in. The wrapper detects the nearest working copy (including
+Git worktrees/submodules with a `.git` file) independently of the build system.
+Use `--update` before the normal pipeline, optionally specifying a remote:
+
+```sh
+build-wrapper --update
+build-wrapper --update github
+build-wrapper --project ./my-project --update origin --json
+build-wrapper --update --vc-system git
+```
+
+| VC system | Marker | Default update | With explicit remote/location |
+| --- | --- | --- | --- |
+| Git | `.git` | `git pull` | `git pull REMOTE refs/heads/CURRENT_BRANCH` |
+| Subversion | `.svn` | `svn update` | Not supported |
+| Mercurial | `.hg` | `hg pull --update` | `hg pull --update REMOTE` |
+| Bazaar | `.bzr` | `bzr pull` | `bzr pull LOCATION` |
+| Pijul | `.pijul` | `pijul pull --all` | `pijul pull --all REMOTE` |
+
+Git without an override uses the configured upstream. With an explicit
+remote it requests the currently checked-out local branch by its full ref,
+not the remote's default branch. Detached HEAD is rejected when a remote is
+given. Git's normal merge/rebase configuration and each VC tool's normal
+update behavior apply: the wrapper does not switch branches, force updates,
+reset working copies or resolve conflicts on its own. SVN updates its
+existing working-copy URL, so an explicit remote is rejected instead of
+performing a switch. Remote names/locations are passed as single arguments.
+
+The update runs in the selected project directory using the **host** VC
+executable, before build-system detection or Pixi resolution, because the
+updated files may change either configuration. The optional update stage
+appears before setup in JSON results; without `--update` existing stage
+positions are unchanged. If update fails, setup/build/lint/test are not run.
+Normal CLI output remains live and the update is captured only in JSON mode.
+
+`--vc-system` is an optional detection override (`hg` and `bzr` are aliases
+for `mercurial` and `bazaar`). At the same directory depth, detection prefers
+Git, SVN, Mercurial, Bazaar, then Pijul. `--update` is not combined with
+`--configure` or `--recursive`: it runs the single-project full pipeline.
 
 ## Build-system support
 
@@ -75,7 +124,7 @@ A failure stops subsequent stages. Missing optional commands are reported as `sk
 
 When multiple project files exist, detection prefers **BitBake → Cargo → Lake → Conan → Meson → CMake → Maven → Just → Make**. Use `--system` to override this order.
 
-The default output directory is `build` for Conan, CMake, Meson and Make, and `target` for Cargo, Just and Maven; Lean uses `.lake/build`. Override it with `--target DIR`. Relative target paths are resolved under the project directory. BitBake uses its initialized build directory instead.
+The default output directory is `build` for Conan, CMake, Meson and Make, and `target` for Just and Maven; Lean uses `.lake/build`. Cargo resolves its actual target directory using `cargo metadata --no-deps --format-version=1` and reads `target_directory` in Rust with serde_json. The query runs in the project directory and in the same execution environment as the build (including Pixi), honoring Cargo workspace roots, `CARGO_TARGET_DIR` and Cargo configuration. If metadata fails or is invalid the CLI reports the error instead of guessing a path. Explicit `--target DIR` and selected isolated directories take precedence and bypass the probe. Relative target overrides are resolved under the project directory. BitBake uses its initialized build directory instead.
 
 ## Meson lint and tests
 
@@ -92,7 +141,7 @@ the test prerequisites. Custom command profiles can override these defaults.
 
 Pixi is an environment provider, not a build system. A project with both
 `meson.build` and `pixi.toml`, for example, still uses the Meson profile,
-but every configured stage runs under Pixi. You can run `build-wrapper`
+but every configured build pipeline stage runs under Pixi. The optional VC update runs on the host first. You can run `build-wrapper`
 directly from the project directory without first activating Pixi.
 
 The CLI looks in the project directory and its ancestors for the nearest
@@ -277,6 +326,7 @@ The `--` separates wrapper options from the underlying build-system arguments. `
 build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
               [--commands FILE.json] [--setup auto|always|never]
               [--environment auto|native|pixi] [--pixi-env NAME]
+              [--update [REMOTE]] [--vc-system SYSTEM]
               [--configure-arg ARG] [--configure -- ARGS...]
               [--no-setup] [--recipe RECIPE] [--test-task TASK] [--json]
 ```
@@ -285,6 +335,8 @@ build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
 | --- | --- |
 | `--project DIR` | Project root; defaults to `.` |
 | `--system SYSTEM` | Select `bitbake`, `cargo`, `conan`, `cmake`, `meson`, `maven`, `just`, `make`, `lake` or `lean` |
+| `--update [REMOTE]` | Update the repository before build/lint/test, optionally overriding the remote |
+| `--vc-system SYSTEM` | Override VC detection for `--update` |
 | `--environment MODE` | Select `auto` (default), `native`, or require `pixi` |
 | `--pixi-env NAME` | Select a named Pixi environment (requires a Pixi manifest) |
 | `--target DIR` | Override the build/output directory |
@@ -298,7 +350,7 @@ build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
 | `--json` | Emit machine-readable results |
 | `--help`, `-h` | Display usage |
 
-Exit codes: **0** success, **1** a build/configure stage returned failure, **2** a wrapper configuration or launch error.
+Exit codes: **0** success, **1** a pipeline stage returned failure, **2** a wrapper configuration or launch error.
 
 ## Custom command profiles
 
@@ -396,11 +448,14 @@ For Conan, `commands()` returns no build command if there is no Python recipe.
 
 Important API details:
 
+- `BuildSystem::resolve_default_target_dir(project, environment)` resolves the effective target directory, reporting Cargo metadata errors. The older infallible `default_target_dir(project)` resolves through native Cargo when possible and retains the conventional-path fallback for compatibility.
 - `BltRunner::new` defaults to **`SetupMode::Always`**, preserving compatibility with existing library callers. Set `setup_mode` and `setup_marker` for auto configuration.
 - `run()` returns a `RunReport` with per-stage status, command, output, exit code and duration.
+- `run_live_with_observers()` inherits the caller's streams, reports stage starts and completions, and returns empty captured-output fields.
 - `run_with_observer(...)` reports stages just before execution.
 - `run_setup = false` remains available for callers that handle setup separately, including the existing `aiagents` integration.
 - `process::execute` is available for direct command execution.
+- `VcSystem::detect(project)` resolves the nearest VC marker. `update_command(project, remote)` resolves the native update command; `update(project, remote, live)` executes it and returns an Update stage result. Library callers can update before detecting their build system.
 
 ## Integration with aiagents
 
@@ -494,7 +549,7 @@ end-to-end suite is not a substitute for the smaller, dependency-free tests in
 ## Security and limitations
 
 - Running a build may execute arbitrary code from the target project. **This tool is not a sandbox.**
-- Output is captured rather than streamed.
+- JSON mode and the default library API capture output; normal CLI mode streams it directly.
 - There is currently no command timeout or automatic retry.
 - Automatic configuration checks for setup markers; it does not independently compare configuration options or file timestamps.
 - The framework has no LLM dependency and does not modify project source files to fix failures.
@@ -511,7 +566,7 @@ build-wrapper --recursive /path/to/projects
 build-wrapper -r . --json
 ```
 
-Recursive mode discovers buildable directories (including the root) before execution, using the normal detection precedence. Projects run sequentially in sorted path order with their own default target directories. Directory symlinks and subdirectories named `.git`, `.lake`, `.pixi`, `target`, `build`, and `node_modules` are skipped. Failed projects do not prevent subsequent builds. Exit codes: 0 all successful, 1 any failed, 2 discovery/configuration error (including no projects). JSON mode emits a single aggregate object. Recursive mode supports setup and environment options and JSON, but not single-project overrides or configure-only mode.
+Recursive mode discovers buildable directories (including the root) before execution, using the normal detection precedence. Projects run sequentially in sorted path order with their own resolved default target directories. Directory symlinks and subdirectories named `.git`, `.lake`, `.pixi`, `target`, `build`, and `node_modules` are skipped. Failed projects do not prevent subsequent builds. Exit codes: 0 all successful, 1 any failed, 2 discovery/configuration error (including no projects). JSON mode emits a single aggregate object. Recursive mode supports setup and environment options and JSON, but not single-project overrides or configure-only mode.
 
 ## Isolated build directories
 

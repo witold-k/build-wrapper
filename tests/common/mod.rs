@@ -41,25 +41,12 @@ impl Project {
 }
 
 fn cargo_target_dir() -> PathBuf {
-    // Cargo metadata respects workspace roots, CARGO_TARGET_DIR and
-    // target-dir configuration (including a shared external target).
-    let output = Command::new("cargo")
-        .args(["metadata", "--no-deps", "--format-version", "1"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-        .expect("failed to run cargo metadata");
-    assert!(
-        output.status.success(),
-        "cargo metadata failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("invalid cargo metadata JSON");
-    PathBuf::from(
-        metadata["target_directory"]
-            .as_str()
-            .expect("cargo metadata missing target_directory"),
-    )
+    BuildSystem::Cargo
+        .resolve_default_target_dir(
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+            &build_wrapper::ExecutionEnvironment::Native,
+        )
+        .expect("failed to resolve Cargo target directory for test fixtures")
 }
 
 fn copy_fixture(source: &Path, dest: &Path, skip_broken: bool) {
@@ -96,7 +83,11 @@ pub fn toolchain(name: &str, tools: &[&str]) -> bool {
 
 pub fn run(project: &Path, system: BuildSystem) -> build_wrapper::RunReport {
     assert_eq!(BuildSystem::detect(project), Some(system));
-    let target = system.default_target_dir(project);
+    let target = if system == BuildSystem::Cargo {
+        PathBuf::from("target")
+    } else {
+        system.default_target_dir(project)
+    };
     let commands = system.commands(project, &target);
     let mut runner = BltRunner::new(project, commands);
     runner.setup_mode = SetupMode::Auto;
