@@ -3,12 +3,14 @@
 
 mod common;
 
-use common::{assert_build_fails, assert_pass, run, toolchain, Project};
 use build_wrapper::{BuildSystem, StageStatus};
+use common::{Project, assert_build_fails, assert_pass, run, toolchain};
 
 #[test]
 fn cpp_meson_end_to_end() {
-    if !toolchain("Meson/C++", &["meson", "ninja", "c++"]) { return; }
+    if !toolchain("Meson/C++", &["meson", "ninja", "c++"]) {
+        return;
+    }
     let project = Project::new("meson");
     let first = run(&project.0, BuildSystem::Meson);
     assert_pass(&first);
@@ -21,7 +23,6 @@ fn cpp_meson_end_to_end() {
     project.use_broken_sources("meson");
     assert_build_fails(&run(&project.0, BuildSystem::Meson));
 }
-
 
 #[cfg(unix)]
 #[test]
@@ -49,13 +50,19 @@ run_target('lint', command: [sh, '-c', 'echo lint >> calls'])
     let report = run(&project.0, BuildSystem::Meson);
     assert_pass(&report);
     assert_eq!(report.stages[2].status, StageStatus::Succeeded);
-    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "build\nlint\ntest\n");
+    assert_eq!(
+        std::fs::read_to_string(&calls).unwrap(),
+        "build\nlint\ntest\n"
+    );
 
     // An incremental build still runs the stale target only once.
     std::fs::write(&calls, "").unwrap();
     let report = run(&project.0, BuildSystem::Meson);
     assert_pass(&report);
-    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "build\nlint\ntest\n");
+    assert_eq!(
+        std::fs::read_to_string(&calls).unwrap(),
+        "build\nlint\ntest\n"
+    );
 
     // A changed target must be discovered after Meson regenerates.
     std::fs::write(&calls, "").unwrap();
@@ -67,7 +74,11 @@ run_target('lint', command: [sh, '-c', 'echo lint >> calls'])
 
     // A failed lint prevents the test stage.
     std::fs::write(&calls, "").unwrap();
-    std::fs::write(&meson_file, format!("{base}{build_script}\nrun_target('lint', command: [sh, '-c', 'exit 1'])\n")).unwrap();
+    std::fs::write(
+        &meson_file,
+        format!("{base}{build_script}\nrun_target('lint', command: [sh, '-c', 'exit 1'])\n"),
+    )
+    .unwrap();
     let report = run(&project.0, BuildSystem::Meson);
     assert_eq!(report.stages[1].status, StageStatus::Succeeded);
     assert_eq!(report.stages[2].status, StageStatus::Failed);

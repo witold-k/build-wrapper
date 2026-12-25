@@ -43,6 +43,13 @@ pub enum SetupMode {
 pub struct BltRunner {
     pub project_dir: PathBuf,
     pub commands: BuildCommands,
+    /// Optional dependency preparation executed before setup, even if the
+    /// configured Meson directory already exists.
+    pub prepare: Option<CommandSpec>,
+    pub profile_check: Option<CommandSpec>,
+    pub profile_detect: Option<CommandSpec>,
+    pub recipe_exports: Vec<CommandSpec>,
+    pub install: Option<CommandSpec>,
     pub run_setup: bool,
     pub setup_mode: SetupMode,
     pub setup_marker: Option<PathBuf>,
@@ -53,6 +60,11 @@ impl BltRunner {
         Self {
             project_dir: project_dir.into(),
             commands,
+            prepare: None,
+            profile_check: None,
+            profile_detect: None,
+            recipe_exports: Vec::new(),
+            install: None,
             run_setup: true,
             setup_mode: SetupMode::Always,
             setup_marker: None,
@@ -98,32 +110,57 @@ impl BltRunner {
             return Err(BuildError::MissingBuildCommand);
         }
         if !self.project_dir.is_dir() {
-            return Err(BuildError::InvalidProjectDirectory(self.project_dir.clone()));
+            return Err(BuildError::InvalidProjectDirectory(
+                self.project_dir.clone(),
+            ));
         }
-        let setup_enabled = self.run_setup && match self.setup_mode {
-            SetupMode::Always => true,
-            SetupMode::Never => false,
-            SetupMode::Auto => self.setup_marker.as_ref().is_none_or(|marker| {
-                let marker = if marker.is_absolute() {
-                    marker.clone()
-                } else {
-                    self.project_dir.join(marker)
-                };
-                !marker.is_file()
-            }),
-        };
-        let mut results = Vec::with_capacity(4);
-        let stages = [
+        let setup_enabled = self.run_setup
+            && match self.setup_mode {
+                SetupMode::Always => true,
+                SetupMode::Never => false,
+                SetupMode::Auto => self.setup_marker.as_ref().is_none_or(|marker| {
+                    let marker = if marker.is_absolute() {
+                        marker.clone()
+                    } else {
+                        self.project_dir.join(marker)
+                    };
+                    !marker.is_file()
+                }),
+            };
+        let mut results = Vec::new();
+        let mut stages = Vec::new();
+        if self.profile_check.is_some() {
+            stages.push((Stage::ProfileCheck, self.profile_check.as_ref()));
+            stages.push((Stage::ProfileDetect, self.profile_detect.as_ref()));
+        }
+        stages.extend(
+            self.recipe_exports
+                .iter()
+                .map(|cmd| (Stage::RecipeExport, Some(cmd))),
+        );
+        stages.extend([
+            (Stage::Prepare, self.prepare.as_ref()),
             (
                 Stage::Setup,
-                if setup_enabled { self.commands.setup.as_ref() } else { None },
+                if setup_enabled {
+                    self.commands.setup.as_ref()
+                } else {
+                    None
+                },
             ),
             (Stage::Build, self.commands.build.as_ref()),
             (Stage::Lint, self.commands.lint.as_ref()),
             (Stage::Test, self.commands.test.as_ref()),
-        ];
+        ]);
+        if self.install.is_some() {
+            stages.push((Stage::Install, self.install.as_ref()));
+        }
+        let mut default_profile_exists = false;
         let mut failed = false;
         for (stage, command) in stages {
+            if stage == Stage::Prepare && self.prepare.is_none() {
+                continue;
+            }
             let result = if failed {
                 StageResult {
                     stage,
@@ -135,6 +172,8 @@ impl BltRunner {
                     duration_ms: 0,
                     error: None,
                 }
+            } else if stage == Stage::ProfileDetect && default_profile_exists {
+                Self::skipped(stage)
             } else if let Some(command) = command {
                 let enabled = self.command_enabled(command).and_then(|enabled| {
                     if stage == Stage::Build && !enabled {
@@ -146,7 +185,26 @@ impl BltRunner {
                 match enabled {
                     Ok(true) => {
                         before_stage(stage);
-                        process::execute_stage(stage, command, &self.project_dir, live)
+                        if stage == Stage::ProfileCheck {
+                            // Capture the machine-readable listing even in live mode.
+                            let mut result =
+                                process::execute_stage(stage, command, &self.project_dir, false);
+                            if result.succeeded() {
+                                match profile_exists(&result.stdout) {
+                                    Ok(exists) => default_profile_exists = exists,
+                                    Err(error) => {
+                                        result.status = StageStatus::Failed;
+                                        result.error = Some(error);
+                                    }
+                                }
+                            }
+                            if live && !result.stderr.is_empty() {
+                                eprint!("{}", result.stderr);
+                            }
+                            result
+                        } else {
+                            process::execute_stage(stage, command, &self.project_dir, live)
+                        }
                     }
                     Ok(false) => Self::skipped(stage),
                     Err(error) => StageResult {
@@ -200,4 +258,14 @@ impl BltRunner {
             .map_err(|err| format!("invalid Meson targets {}: {err}", path.display()))?;
         Ok(targets.iter().any(|target| target.name == condition.name))
     }
+}
+
+// Conan 2 returns a JSON list of profile names (some versions wrap it).
+fn profile_exists(output: &str) -> Result<bool, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(output).map_err(|err| format!("invalid Conan profile list: {err}"))?;
+    let profiles = value.get("profiles").unwrap_or(&value);
+    let profiles: Vec<String> = serde_json::from_value(profiles.clone())
+        .map_err(|err| format!("invalid Conan profile list: {err}"))?;
+    Ok(profiles.iter().any(|name| name == "default"))
 }

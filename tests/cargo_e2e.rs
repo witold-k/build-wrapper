@@ -3,14 +3,20 @@
 
 mod common;
 
-use common::{assert_build_fails, assert_pass, run, toolchain, Project};
 use build_wrapper::{BuildSystem, StageStatus};
+use common::{Project, assert_build_fails, assert_pass, run, toolchain};
 use std::process::Command;
 
 #[test]
 fn rust_cargo_end_to_end() {
-    if !toolchain("Cargo/Rust", &["cargo", "rustc"]) { return; }
-    if !Command::new("cargo").args(["clippy", "--version"]).output().is_ok_and(|o| o.status.success()) {
+    if !toolchain("Cargo/Rust", &["cargo", "rustc"]) {
+        return;
+    }
+    if !Command::new("cargo")
+        .args(["clippy", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
         if std::env::var_os("BUILD_WRAPPER_E2E_REQUIRED").is_some() {
             panic!("Cargo/Rust: cargo-clippy is required");
         }

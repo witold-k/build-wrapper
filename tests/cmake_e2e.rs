@@ -3,12 +3,14 @@
 
 mod common;
 
-use common::{assert_build_fails, assert_pass, run, toolchain, Project};
 use build_wrapper::{BuildSystem, StageStatus};
+use common::{Project, assert_build_fails, assert_pass, run, toolchain};
 
 #[test]
 fn cpp_cmake_end_to_end() {
-    if !toolchain("CMake/C++", &["cmake", "ninja", "c++", "ctest"]) { return; }
+    if !toolchain("CMake/C++", &["cmake", "ninja", "c++", "ctest"]) {
+        return;
+    }
     let project = Project::new("cmake");
     let first = run(&project.0, BuildSystem::Cmake);
     assert_pass(&first);
@@ -20,4 +22,3 @@ fn cpp_cmake_end_to_end() {
     project.use_broken_sources("cmake");
     assert_build_fails(&run(&project.0, BuildSystem::Cmake));
 }
-

@@ -108,12 +108,8 @@ impl ExecutionEnvironment {
         if command.program.is_empty() {
             return Ok(command);
         }
-        let mut wrapped = CommandSpec::new(program).args([
-            "run",
-            "--manifest-path",
-            manifest,
-            "--executable",
-        ]);
+        let mut wrapped =
+            CommandSpec::new(program).args(["run", "--manifest-path", manifest, "--executable"]);
         if let Some(name) = name {
             wrapped = wrapped.args(["--environment", name]);
         }

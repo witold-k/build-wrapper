@@ -21,21 +21,29 @@ impl Project {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let suite = std::env::current_exe()
             .ok()
-            .and_then(|path| path.file_stem().map(|name| name.to_string_lossy().into_owned()))
+            .and_then(|path| {
+                path.file_stem()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
             .unwrap_or_else(|| "e2e".to_owned());
         let dir = cargo_target_dir()
             .join("build-wrapper-e2e")
             .join(format!("{suite}-{}-{id}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests").join("fixtures").join(fixture);
+            .join("tests")
+            .join("fixtures")
+            .join(fixture);
         copy_fixture(&source, &dir, true);
         Self(dir)
     }
 
     pub fn use_broken_sources(&self, fixture: &str) {
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests").join("fixtures").join(fixture).join("broken");
+            .join("tests")
+            .join("fixtures")
+            .join(fixture)
+            .join("broken");
         copy_fixture(&source, &self.0, false);
     }
 }
@@ -53,7 +61,9 @@ fn copy_fixture(source: &Path, dest: &Path, skip_broken: bool) {
     for entry in fs::read_dir(source).expect("fixture directory missing") {
         let entry = entry.expect("invalid fixture entry");
         let name = entry.file_name();
-        if skip_broken && name == "broken" { continue; }
+        if skip_broken && name == "broken" {
+            continue;
+        }
         let target = dest.join(&name);
         if entry.file_type().unwrap().is_dir() {
             fs::create_dir_all(&target).unwrap();
@@ -62,7 +72,6 @@ fn copy_fixture(source: &Path, dest: &Path, skip_broken: bool) {
             fs::copy(entry.path(), target).expect("failed to copy fixture source");
         }
     }
-
 }
 
 fn available(program: &str) -> bool {
@@ -70,7 +79,11 @@ fn available(program: &str) -> bool {
 }
 
 pub fn toolchain(name: &str, tools: &[&str]) -> bool {
-    let missing: Vec<_> = tools.iter().copied().filter(|tool| !available(tool)).collect();
+    let missing: Vec<_> = tools
+        .iter()
+        .copied()
+        .filter(|tool| !available(tool))
+        .collect();
     if missing.is_empty() {
         return true;
     }
@@ -97,14 +110,30 @@ pub fn run(project: &Path, system: BuildSystem) -> build_wrapper::RunReport {
 
 pub fn assert_pass(report: &build_wrapper::RunReport) {
     assert!(report.succeeded(), "unexpected build failure: {report:#?}");
-    assert_eq!(report.stages.iter().find(|s| s.stage == Stage::Build).unwrap().status,
-        StageStatus::Succeeded);
+    assert_eq!(
+        report
+            .stages
+            .iter()
+            .find(|s| s.stage == Stage::Build)
+            .unwrap()
+            .status,
+        StageStatus::Succeeded
+    );
 }
 
 pub fn assert_build_fails(report: &build_wrapper::RunReport) {
-    assert!(!report.succeeded(), "broken source unexpectedly built: {report:#?}");
+    assert!(
+        !report.succeeded(),
+        "broken source unexpectedly built: {report:#?}"
+    );
     assert_eq!(report.first_failure().unwrap().stage, Stage::Build);
-    assert_eq!(report.stages.iter().find(|s| s.stage == Stage::Test).unwrap().status,
-        StageStatus::NotRun);
+    assert_eq!(
+        report
+            .stages
+            .iter()
+            .find(|s| s.stage == Stage::Test)
+            .unwrap()
+            .status,
+        StageStatus::NotRun
+    );
 }
-

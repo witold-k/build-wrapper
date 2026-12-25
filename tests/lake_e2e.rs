@@ -3,12 +3,14 @@
 
 mod common;
 
-use common::{assert_build_fails, assert_pass, run, toolchain, Project};
 use build_wrapper::{BuildSystem, StageStatus};
+use common::{Project, assert_build_fails, assert_pass, run, toolchain};
 
 #[test]
 fn lean_lake_end_to_end() {
-    if !toolchain("Lean/Lake", &["lake", "lean"]) { return; }
+    if !toolchain("Lean/Lake", &["lake", "lean"]) {
+        return;
+    }
     // Elan shims can exist even when no Lean toolchain has been configured.
     if !["lake", "lean"].iter().all(|tool| {
         std::process::Command::new(tool)
@@ -30,4 +32,3 @@ fn lean_lake_end_to_end() {
     project.use_broken_sources("lake");
     assert_build_fails(&run(&project.0, BuildSystem::Lake));
 }
-

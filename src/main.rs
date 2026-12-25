@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use build_wrapper::{BltRunner, BuildCommands, BuildConfig, BuildSystem, EnvironmentMode, ExecutionEnvironment, SetupMode, Stage, StageResult, StageStatus, VcSystem, MuxSystem, RunReport};
+use build_wrapper::CommandSpec;
+use build_wrapper::{
+    BltRunner, BuildCommands, BuildConfig, BuildSystem, EnvironmentMode, ExecutionEnvironment,
+    MuxSystem, RunReport, SetupMode, Stage, StageResult, StageStatus, VcSystem,
+};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -49,6 +53,9 @@ OPTIONS:
     --pixi-env NAME
         Select a named Pixi environment; requires a Pixi manifest.
 
+    --pixi-manifest FILE
+        Explicit Pixi manifest (useful for shared workspaces outside the source tree).
+
     -i, --isolated
         Use $HOME/.products/<project path relative to HOME>.
         Existing isolated directories are selected automatically.
@@ -77,6 +84,10 @@ OPTIONS:
 
     --test-task TASK
         Optional BitBake task to execute after a successful build.
+
+    --install
+        Build, lint and test in release mode, then install on success.
+        Supported: Cargo, CMake, Meson.
 
     --configure
         Run only the configured setup command.
@@ -112,7 +123,8 @@ Commands are executed directly, never through a shell.
 }
 
 fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
-    args.next().ok_or_else(|| format!("missing value for {flag}"))
+    args.next()
+        .ok_or_else(|| format!("missing value for {flag}"))
 }
 
 fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
@@ -128,10 +140,12 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
     let mut setup_mode = SetupMode::Auto;
     let mut environment_mode = EnvironmentMode::Auto;
     let mut pixi_env = None;
+    let mut pixi_manifest: Option<PathBuf> = None;
     let mut config_args = Vec::new();
     let mut build_targets = Vec::new();
     let mut test_task = None;
     let mut configure_only = false;
+    let mut install = false;
     let mut json = false;
     let mut recursive = None;
     let mut isolated = false;
@@ -184,28 +198,34 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
             }
             "--target" => target = Some(PathBuf::from(take_value(&mut args, &arg)?)),
             "--commands" => command_file = Some(PathBuf::from(take_value(&mut args, &arg)?)),
-            "--environment" => environment_mode = match take_value(&mut args, &arg)?.as_str() {
-                "auto" => EnvironmentMode::Auto,
-                "native" => EnvironmentMode::Native,
-                "pixi" => EnvironmentMode::Pixi,
-                value => return Err(format!("invalid environment mode: {value}")),
-            },
+            "--environment" => {
+                environment_mode = match take_value(&mut args, &arg)?.as_str() {
+                    "auto" => EnvironmentMode::Auto,
+                    "native" => EnvironmentMode::Native,
+                    "pixi" => EnvironmentMode::Pixi,
+                    value => return Err(format!("invalid environment mode: {value}")),
+                }
+            }
             "--pixi-env" => pixi_env = Some(take_value(&mut args, &arg)?),
+            "--pixi-manifest" => pixi_manifest = Some(PathBuf::from(take_value(&mut args, &arg)?)),
             "--no-setup" => setup_mode = SetupMode::Never,
-            "--setup" => setup_mode = match take_value(&mut args, &arg)?.as_str() {
-                "auto" => SetupMode::Auto,
-                "always" => SetupMode::Always,
-                "never" => SetupMode::Never,
-                value => return Err(format!("invalid setup mode: {value}")),
-            },
+            "--setup" => {
+                setup_mode = match take_value(&mut args, &arg)?.as_str() {
+                    "auto" => SetupMode::Auto,
+                    "always" => SetupMode::Always,
+                    "never" => SetupMode::Never,
+                    value => return Err(format!("invalid setup mode: {value}")),
+                }
+            }
             "--recipe" => build_targets.push(take_value(&mut args, &arg)?),
             "--test-task" => test_task = Some(take_value(&mut args, &arg)?),
             "--configure-arg" => config_args.push(take_value(&mut args, &arg)?),
             "--configure" => configure_only = true,
+            "--install" => install = true,
             "--" if configure_only => {
                 config_args.extend(args);
                 break;
-            },
+            }
             "--json" => json = true,
             "--help" | "-h" => {
                 print!("{}", usage());
@@ -214,11 +234,21 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
             _ => return Err(format!("unknown argument: {arg}\n{}", usage())),
         }
     }
+    if install
+        && (configure_only
+            || recursive.is_some()
+            || command_file.is_some()
+            || setup_mode == SetupMode::Never)
+    {
+        return Err("--install requires a full built-in single-project pipeline".into());
+    }
     if isolated && (target.is_some() || command_file.is_some()) {
         return Err("--isolated conflicts with --target and --commands".to_owned());
     }
-    if environment_mode == EnvironmentMode::Native && pixi_env.is_some() {
-        return Err("--pixi-env conflicts with --environment native".into());
+    if environment_mode == EnvironmentMode::Native
+        && (pixi_env.is_some() || pixi_manifest.is_some())
+    {
+        return Err("--pixi-env and --pixi-manifest conflict with --environment native".into());
     }
     if update.is_none() && vc_system_name.is_some() {
         return Err("--vc-system requires --update".into());
@@ -227,9 +257,12 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
         return Err("--update runs the full build pipeline and cannot be combined with --configure or --recursive".into());
     }
     if clipboard_only {
-        let mux = mux_system_name.as_deref().map(|name| {
-            MuxSystem::parse(name).ok_or_else(|| format!("unsupported multiplexer: {name}"))
-        }).transpose()?;
+        let mux = mux_system_name
+            .as_deref()
+            .map(|name| {
+                MuxSystem::parse(name).ok_or_else(|| format!("unsupported multiplexer: {name}"))
+            })
+            .transpose()?;
         *clipboard = Some(mux);
         if !clipboard_conflict {
             return Ok(true);
@@ -238,15 +271,29 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
         return Err("--mux-system requires --cb".into());
     }
     if let Some(root) = recursive {
-        if project_explicit || system_name.is_some() || target.is_some()
-            || command_file.is_some() || configure_only || !config_args.is_empty()
-            || !build_targets.is_empty() || test_task.is_some()
+        if project_explicit
+            || system_name.is_some()
+            || target.is_some()
+            || command_file.is_some()
+            || configure_only
+            || !config_args.is_empty()
+            || !build_targets.is_empty()
+            || test_task.is_some()
         {
             return Err("--recursive supports automatic detection, --isolated, --setup, --environment, --pixi-env and --json only".to_owned());
         }
-        return run_recursive(&root, setup_mode, json, isolated, environment_mode, pixi_env.as_deref());
+        return run_recursive(
+            &root,
+            setup_mode,
+            json,
+            isolated,
+            environment_mode,
+            pixi_env.as_deref(),
+            pixi_manifest.as_deref(),
+        );
     }
-    project = project.canonicalize()
+    project = project
+        .canonicalize()
         .map_err(|e| format!("invalid project directory {}: {e}", project.display()))?;
     if configure_only && setup_mode == SetupMode::Never {
         return Err("--configure conflicts with --setup never".to_owned());
@@ -285,8 +332,14 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
             print_stage_result(&result, &project);
         }
         if !result.succeeded() {
-            let mut report = RunReport { stages: vec![result] };
-            for stage in [Stage::Setup, Stage::Build, Stage::Lint, Stage::Test] {
+            let mut report = RunReport {
+                stages: vec![result],
+            };
+            let mut stages = vec![Stage::Setup, Stage::Build, Stage::Lint, Stage::Test];
+            if install {
+                stages.push(Stage::Install);
+            }
+            for stage in stages {
                 let result = StageResult {
                     stage,
                     status: StageStatus::NotRun,
@@ -303,15 +356,26 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
                 report.stages.push(result);
             }
             if json {
-                println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
             }
             return Ok(false);
         }
         update_result = Some(result);
     }
-    let environment = ExecutionEnvironment::resolve(&project, environment_mode, pixi_env.as_deref())?;
+    let environment = resolve_environment(
+        &project,
+        environment_mode,
+        pixi_env.as_deref(),
+        pixi_manifest.as_deref(),
+    )?;
     let mut setup_marker = None;
     let mut detected_system = None;
+    let mut prepare_command = None;
+    let mut install_command = None;
+    let mut bootstrap = None;
     let commands: BuildCommands = if let Some(config_path) = command_file {
         let contents = fs::read_to_string(&config_path)
             .map_err(|e| format!("cannot read {}: {e}", config_path.display()))?;
@@ -326,9 +390,15 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
         };
         detected_system = Some(system);
         if system == BuildSystem::Bitbake && target.is_some() {
-            return Err("BitBake uses its initialized build directory; use --project instead of --target".to_owned());
+            return Err(
+                "BitBake uses its initialized build directory; use --project instead of --target"
+                    .to_owned(),
+            );
         }
-        if system == BuildSystem::Conan && !configure_only && !project.join("conanfile.py").is_file() {
+        if system == BuildSystem::Conan
+            && !configure_only
+            && !project.join("conanfile.py").is_file()
+        {
             return Err("Conan builds require conanfile.py; for conanfile.txt use --configure or provide a native build via --commands".to_owned());
         }
         let target = select_target(&project, system, target, isolated, &environment)?;
@@ -337,9 +407,38 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
         config.setup_args = config_args;
         config.build_targets = build_targets;
         config.test_task = test_task;
-        system.commands_with_config(&config)?
+        let mut commands = system.commands_with_config(&config)?;
+        if install {
+            install_command =
+                Some(environment.wrap_command(release_install(system, &config, &mut commands)?)?);
+            setup_mode = SetupMode::Always;
+        }
+        if let Some((prepare, native_file)) =
+            conan_meson_prepare(&project, system, &config.target_dir)
+        {
+            if configure_only {
+                return Err("Meson with conanfile.txt needs Conan installation first; run the full pipeline or use --system conan --configure".into());
+            }
+            commands
+                .setup
+                .as_mut()
+                .expect("Meson always has setup")
+                .args
+                .extend([
+                    "--native-file".into(),
+                    native_file.to_string_lossy().into_owned(),
+                ]);
+            prepare_command = Some(prepare);
+        }
+        if !configure_only && (prepare_command.is_some() || system == BuildSystem::Conan) {
+            bootstrap = Some(conan_bootstrap(&project, &environment)?);
+        }
+        commands
     };
     let commands = environment.wrap(commands)?;
+    let prepare_command = prepare_command
+        .map(|cmd| environment.wrap_command(cmd))
+        .transpose()?;
     if !json && !configure_only {
         match detected_system {
             Some(system) => eprintln!("## [BLT] Build system: {system:?}"),
@@ -348,16 +447,24 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
         eprintln!("## [BLT] Environment: {environment}");
     }
     if configure_only {
-        let setup = commands.setup.as_ref()
+        let setup = commands
+            .setup
+            .as_ref()
             .ok_or("--configure requires a configured setup command")?;
-        let launch_error = |err| format!("cannot launch configure command {:?} {:?} in {}: {err}", setup.program, setup.args, project.display());
+        let launch_error = |err| {
+            format!(
+                "cannot launch configure command {:?} {:?} in {}: {err}",
+                setup.program,
+                setup.args,
+                project.display()
+            )
+        };
         if !json {
-            let status = build_wrapper::process::execute_inherited(setup, &project)
-                .map_err(launch_error)?;
+            let status =
+                build_wrapper::process::execute_inherited(setup, &project).map_err(launch_error)?;
             return Ok(status.success());
         }
-        let output = build_wrapper::process::execute(setup, &project)
-            .map_err(launch_error)?;
+        let output = build_wrapper::process::execute(setup, &project).map_err(launch_error)?;
         let report = serde_json::json!({
             "command": setup,
             "exit_code": output.status.code(),
@@ -365,10 +472,18 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
             "stdout": String::from_utf8_lossy(&output.stdout),
             "stderr": String::from_utf8_lossy(&output.stderr),
         });
-        println!("{}", serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?
+        );
         return Ok(output.status.success());
     }
     let mut runner = BltRunner::new(&project, commands);
+    runner.prepare = prepare_command;
+    runner.install = install_command;
+    if let Some(bootstrap) = bootstrap {
+        bootstrap.apply(&mut runner);
+    }
     runner.setup_mode = setup_mode;
     runner.setup_marker = setup_marker;
     let mut report = run_pipeline(&runner, &project, json).map_err(|e| e.to_string())?;
@@ -376,7 +491,10 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
         report.stages.insert(0, result);
     }
     if json {
-        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
     }
     Ok(report.succeeded())
 }
@@ -410,13 +528,200 @@ fn print_stage_result(result: &build_wrapper::StageResult, project: &Path) {
     }
 }
 
-fn select_target(project: &Path, system: BuildSystem, explicit: Option<PathBuf>, isolated: bool, environment: &ExecutionEnvironment) -> Result<PathBuf, String> {
+fn conan_meson_prepare(
+    project: &Path,
+    system: BuildSystem,
+    target: &Path,
+) -> Option<(build_wrapper::CommandSpec, PathBuf)> {
+    if system != BuildSystem::Meson || !project.join("conanfile.txt").is_file() {
+        return None;
+    }
+    let folder = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        project.join(target)
+    };
+    // Conan's MesonToolchain generator writes the native file to the
+    // requested output directory. This uses the same folder for both tools.
+    let prepare = BuildSystem::Conan
+        .commands(project, target)
+        .setup
+        .expect("Conan always has an install command");
+    Some((prepare, folder.join("conan_meson_native.ini")))
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ProjectConfig {
+    #[serde(default)]
+    conan: ConanConfig,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ConanConfig {
+    #[serde(default)]
+    local_recipes: Vec<PathBuf>,
+}
+
+struct ConanBootstrap {
+    check: CommandSpec,
+    detect: CommandSpec,
+    exports: Vec<CommandSpec>,
+}
+
+impl ConanBootstrap {
+    fn apply(self, runner: &mut BltRunner) {
+        runner.profile_check = Some(self.check);
+        runner.profile_detect = Some(self.detect);
+        runner.recipe_exports = self.exports;
+    }
+}
+
+fn conan_bootstrap(
+    project: &Path,
+    environment: &ExecutionEnvironment,
+) -> Result<ConanBootstrap, String> {
+    let path = project.join("build-wrapper.toml");
+    let config = match fs::read_to_string(&path) {
+        Ok(contents) => toml::from_str::<ProjectConfig>(&contents)
+            .map_err(|err| format!("invalid {}: {err}", path.display()))?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => ProjectConfig::default(),
+        Err(err) => return Err(format!("cannot read {}: {err}", path.display())),
+    };
+    let mut exports = Vec::new();
+    for recipe in config.conan.local_recipes {
+        if recipe.is_absolute() || recipe.as_os_str().is_empty() {
+            return Err("Conan local_recipes entries must be relative to the project".into());
+        }
+        let resolved = project
+            .join(&recipe)
+            .canonicalize()
+            .map_err(|err| format!("invalid local Conan recipe {}: {err}", recipe.display()))?;
+        if !resolved.starts_with(project) || !resolved.join("conanfile.py").is_file() {
+            return Err(format!(
+                "local Conan recipe must be a project directory containing conanfile.py: {}",
+                recipe.display()
+            ));
+        }
+        let resolved = resolved.to_str().ok_or("local recipe path is not UTF-8")?;
+        exports
+            .push(environment.wrap_command(CommandSpec::new("conan").args(["export", resolved]))?);
+    }
+    Ok(ConanBootstrap {
+        check: environment.wrap_command(CommandSpec::new("conan").args([
+            "profile",
+            "list",
+            "--format=json",
+        ]))?,
+        detect: environment.wrap_command(CommandSpec::new("conan").args(["profile", "detect"]))?,
+        exports,
+    })
+}
+
+fn release_install(
+    system: BuildSystem,
+    config: &BuildConfig,
+    commands: &mut BuildCommands,
+) -> Result<CommandSpec, String> {
+    let target = config.project_dir.join(&config.target_dir);
+    let target_arg = target.to_str().ok_or("target path is not UTF-8")?;
+    match system {
+        BuildSystem::Cargo => {
+            for cmd in [&mut commands.build, &mut commands.lint, &mut commands.test]
+                .into_iter()
+                .flatten()
+            {
+                cmd.args.push("--release".into());
+            }
+            Ok(CommandSpec::new("cargo").args([
+                "install",
+                "--path",
+                ".",
+                "--target-dir",
+                target_arg,
+            ]))
+        }
+        BuildSystem::Cmake => {
+            commands
+                .setup
+                .as_mut()
+                .unwrap()
+                .args
+                .push("-DCMAKE_BUILD_TYPE=Release".into());
+            commands
+                .build
+                .as_mut()
+                .unwrap()
+                .args
+                .extend(["--config".into(), "Release".into()]);
+            commands
+                .test
+                .as_mut()
+                .unwrap()
+                .args
+                .extend(["-C".into(), "Release".into()]);
+            Ok(CommandSpec::new("cmake").args(["--install", target_arg, "--config", "Release"]))
+        }
+        BuildSystem::Meson => {
+            let setup = commands.setup.as_mut().unwrap();
+            setup.args.push("--buildtype=release".into());
+            if target.join("meson-private/coredata.dat").is_file() {
+                setup.args.push("--reconfigure".into());
+            }
+            Ok(CommandSpec::new("meson").args(["install", "-C", target_arg, "--no-rebuild"]))
+        }
+        _ => Err(format!("--install is not supported for {system:?}")),
+    }
+}
+
+fn resolve_environment(
+    project: &Path,
+    mode: EnvironmentMode,
+    name: Option<&str>,
+    manifest: Option<&Path>,
+) -> Result<ExecutionEnvironment, String> {
+    if let Some(manifest) = manifest {
+        if mode == EnvironmentMode::Native {
+            return Err("--pixi-manifest conflicts with --environment native".into());
+        }
+        let manifest = manifest
+            .canonicalize()
+            .map_err(|e| format!("invalid Pixi manifest {}: {e}", manifest.display()))?;
+        if !manifest.is_file()
+            || !matches!(
+                manifest.file_name().and_then(|s| s.to_str()),
+                Some("pixi.toml" | "pyproject.toml")
+            )
+        {
+            return Err("--pixi-manifest requires a pixi.toml or pyproject.toml file".into());
+        }
+        return Ok(ExecutionEnvironment::Pixi {
+            manifest,
+            name: name.map(str::to_owned),
+        });
+    }
+    ExecutionEnvironment::resolve(project, mode, name)
+}
+
+fn select_target(
+    project: &Path,
+    system: BuildSystem,
+    explicit: Option<PathBuf>,
+    isolated: bool,
+    environment: &ExecutionEnvironment,
+) -> Result<PathBuf, String> {
     if let Some(target) = explicit {
         return Ok(target);
     }
-    let supported = matches!(system, BuildSystem::Cargo | BuildSystem::Cmake | BuildSystem::Meson);
+    let supported = matches!(
+        system,
+        BuildSystem::Cargo | BuildSystem::Cmake | BuildSystem::Meson
+    );
     if !supported && isolated {
-        return Err(format!("isolated build directory is not supported for {system:?}"));
+        return Err(format!(
+            "isolated build directory is not supported for {system:?}"
+        ));
     }
     let candidate = env::var_os("HOME")
         .and_then(|home| PathBuf::from(home).canonicalize().ok())
@@ -431,13 +736,16 @@ fn select_target(project: &Path, system: BuildSystem, explicit: Option<PathBuf>,
         return Ok(path);
     }
     if isolated {
-        return Err("isolated builds require a source directory below HOME, outside .products".to_owned());
+        return Err(
+            "isolated builds require a source directory below HOME, outside .products".to_owned(),
+        );
     }
     system.resolve_default_target_dir(project, environment)
 }
 
 fn discover(root: &Path) -> Result<Vec<(PathBuf, BuildSystem)>, String> {
-    let root = root.canonicalize()
+    let root = root
+        .canonicalize()
         .map_err(|e| format!("invalid recursive directory {}: {e}", root.display()))?;
     let mut pending = vec![root];
     let mut projects = Vec::new();
@@ -450,16 +758,33 @@ fn discover(root: &Path) -> Result<Vec<(PathBuf, BuildSystem)>, String> {
         if let Some(system) = BuildSystem::detect(&dir) {
             projects.push((dir.clone(), system));
         }
-        let entries = fs::read_dir(&dir)
-            .map_err(|e| format!("cannot scan {}: {e}", dir.display()))?;
+        let entries =
+            fs::read_dir(&dir).map_err(|e| format!("cannot scan {}: {e}", dir.display()))?;
         for entry in entries {
             let entry = entry.map_err(|e| format!("cannot scan {}: {e}", dir.display()))?;
-            let kind = entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
+            let kind = entry
+                .file_type()
+                .map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
             if !kind.is_dir() {
                 continue;
             }
             let name = entry.file_name();
-            if matches!(name.to_str(), Some(".products" | ".git" | ".svn" | ".hg" | ".bzr" | ".pijul" | ".lake" | ".pixi" | "target" | "build" | "node_modules")) {
+            if matches!(
+                name.to_str(),
+                Some(
+                    ".products"
+                        | ".git"
+                        | ".svn"
+                        | ".hg"
+                        | ".bzr"
+                        | ".pijul"
+                        | ".lake"
+                        | ".pixi"
+                        | "target"
+                        | "build"
+                        | "node_modules"
+                )
+            ) {
                 continue;
             }
             pending.push(entry.path());
@@ -469,7 +794,15 @@ fn discover(root: &Path) -> Result<Vec<(PathBuf, BuildSystem)>, String> {
     Ok(projects)
 }
 
-fn run_recursive(root: &Path, setup_mode: SetupMode, json: bool, isolated: bool, environment_mode: EnvironmentMode, pixi_env: Option<&str>) -> Result<bool, String> {
+fn run_recursive(
+    root: &Path,
+    setup_mode: SetupMode,
+    json: bool,
+    isolated: bool,
+    environment_mode: EnvironmentMode,
+    pixi_env: Option<&str>,
+    pixi_manifest: Option<&Path>,
+) -> Result<bool, String> {
     let projects = discover(root)?;
     if projects.is_empty() {
         return Err(format!("no buildable projects found in {}", root.display()));
@@ -479,18 +812,43 @@ fn run_recursive(root: &Path, setup_mode: SetupMode, json: bool, isolated: bool,
     let total = projects.len();
     for (index, (project, system)) in projects.into_iter().enumerate() {
         if !json {
-            eprintln!("## [recursive {}/{}] {} ({:?})", index + 1, total, project.display(), system);
+            eprintln!(
+                "## [recursive {}/{}] {} ({:?})",
+                index + 1,
+                total,
+                project.display(),
+                system
+            );
         }
-        let prepared = ExecutionEnvironment::resolve(&project, environment_mode, pixi_env)
+        let prepared = resolve_environment(&project, environment_mode, pixi_env, pixi_manifest)
             .and_then(|environment| {
                 if !json {
                     eprintln!("## [BLT] Environment: {environment}");
                 }
                 let target = select_target(&project, system, None, isolated, &environment)?;
-                let commands = environment.wrap(system.commands(&project, &target))?;
-                Ok((target, commands))
+                let mut commands = system.commands(&project, &target);
+                let mut prepare = None;
+                if let Some((cmd, native_file)) = conan_meson_prepare(&project, system, &target) {
+                    commands
+                        .setup
+                        .as_mut()
+                        .expect("Meson always has setup")
+                        .args
+                        .extend([
+                            "--native-file".into(),
+                            native_file.to_string_lossy().into_owned(),
+                        ]);
+                    prepare = Some(environment.wrap_command(cmd)?);
+                }
+                let commands = environment.wrap(commands)?;
+                let bootstrap = if prepare.is_some() || system == BuildSystem::Conan {
+                    Some(conan_bootstrap(&project, &environment)?)
+                } else {
+                    None
+                };
+                Ok((target, commands, prepare, bootstrap))
             });
-        let (target, commands) = match prepared {
+        let (target, commands, prepare, bootstrap) = match prepared {
             Ok(prepared) => prepared,
             Err(err) => {
                 failed += 1;
@@ -503,12 +861,18 @@ fn run_recursive(root: &Path, setup_mode: SetupMode, json: bool, isolated: bool,
             }
         };
         let mut runner = BltRunner::new(&project, commands);
+        runner.prepare = prepare;
+        if let Some(bootstrap) = bootstrap {
+            bootstrap.apply(&mut runner);
+        }
         runner.setup_mode = setup_mode;
         runner.setup_marker = system.setup_marker(&project, &target);
         match run_pipeline(&runner, &project, json) {
             Ok(report) => {
                 let success = report.succeeded();
-                if !success { failed += 1; }
+                if !success {
+                    failed += 1;
+                }
                 if json {
                     reports.push(serde_json::json!({"project": project, "system": system, "success": success, "report": report}));
                 }
@@ -524,11 +888,19 @@ fn run_recursive(root: &Path, setup_mode: SetupMode, json: bool, isolated: bool,
         }
     }
     if json {
-        println!("{}", serde_json::to_string_pretty(&serde_json::json!({
-            "projects": reports, "total": total, "failed": failed, "success": failed == 0
-        })).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "projects": reports, "total": total, "failed": failed, "success": failed == 0
+            }))
+            .map_err(|e| e.to_string())?
+        );
     } else {
-        eprintln!("## [recursive] {} succeeded, {} failed", total - failed, failed);
+        eprintln!(
+            "## [recursive] {} succeeded, {} failed",
+            total - failed,
+            failed
+        );
     }
     Ok(failed == 0)
 }
@@ -544,8 +916,11 @@ fn main() {
         }
     };
     if let Some(mux) = clipboard {
-        let result = mux.or_else(MuxSystem::detect)
-            .ok_or_else(|| "no active multiplexer detected; use --mux-system to select one".to_owned())
+        let result = mux
+            .or_else(MuxSystem::detect)
+            .ok_or_else(|| {
+                "no active multiplexer detected; use --mux-system to select one".to_owned()
+            })
             .and_then(MuxSystem::capture)
             .and_then(|text| build_wrapper::clipboard::copy(&text));
         if let Err(err) = result {
@@ -567,31 +942,106 @@ mod isolated_tests {
     #[test]
     fn explicit_target_takes_precedence() {
         let target = PathBuf::from("custom");
-        assert_eq!(select_target(Path::new("/"), BuildSystem::Cargo, Some(target.clone()), false, &ExecutionEnvironment::Native).unwrap(), target);
+        assert_eq!(
+            select_target(
+                Path::new("/"),
+                BuildSystem::Cargo,
+                Some(target.clone()),
+                false,
+                &ExecutionEnvironment::Native
+            )
+            .unwrap(),
+            target
+        );
     }
 
     #[test]
     fn unsupported_isolation_is_rejected() {
-        assert!(select_target(Path::new("/"), BuildSystem::Make, None, true, &ExecutionEnvironment::Native).is_err());
+        assert!(
+            select_target(
+                Path::new("/"),
+                BuildSystem::Make,
+                None,
+                true,
+                &ExecutionEnvironment::Native
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn outside_home_uses_default_or_rejects_isolation() {
-        assert_eq!(select_target(Path::new("/"), BuildSystem::Cmake, None, false, &ExecutionEnvironment::Native).unwrap(), PathBuf::from("build"));
-        assert!(select_target(Path::new("/"), BuildSystem::Cargo, None, true, &ExecutionEnvironment::Native).is_err());
+        assert_eq!(
+            select_target(
+                Path::new("/"),
+                BuildSystem::Cmake,
+                None,
+                false,
+                &ExecutionEnvironment::Native
+            )
+            .unwrap(),
+            PathBuf::from("build")
+        );
+        assert!(
+            select_target(
+                Path::new("/"),
+                BuildSystem::Cargo,
+                None,
+                true,
+                &ExecutionEnvironment::Native
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn isolated_path_is_mirrored_and_reused() {
-        let Some(home) = env::var_os("HOME").and_then(|h| PathBuf::from(h).canonicalize().ok()) else { return; };
-        let relative = PathBuf::from(format!("build-wrapper-isolation-test-{}", std::process::id())).join("nested/project");
+        let Some(home) = env::var_os("HOME").and_then(|h| PathBuf::from(h).canonicalize().ok())
+        else {
+            return;
+        };
+        let relative = PathBuf::from(format!(
+            "build-wrapper-isolation-test-{}",
+            std::process::id()
+        ))
+        .join("nested/project");
         let project = home.join(&relative);
         let product = home.join(".products").join(&relative);
-        assert_eq!(select_target(&project, BuildSystem::Cargo, None, true, &ExecutionEnvironment::Native).unwrap(), product);
-        assert_eq!(select_target(&project, BuildSystem::Cmake, None, false, &ExecutionEnvironment::Native).unwrap(), PathBuf::from("build"));
+        assert_eq!(
+            select_target(
+                &project,
+                BuildSystem::Cargo,
+                None,
+                true,
+                &ExecutionEnvironment::Native
+            )
+            .unwrap(),
+            product
+        );
+        assert_eq!(
+            select_target(
+                &project,
+                BuildSystem::Cmake,
+                None,
+                false,
+                &ExecutionEnvironment::Native
+            )
+            .unwrap(),
+            PathBuf::from("build")
+        );
         fs::create_dir_all(&product).unwrap();
-        let actual = select_target(&project, BuildSystem::Cargo, None, false, &ExecutionEnvironment::Native);
-        fs::remove_dir_all(home.join(".products").join(relative.components().next().unwrap().as_os_str())).unwrap();
+        let actual = select_target(
+            &project,
+            BuildSystem::Cargo,
+            None,
+            false,
+            &ExecutionEnvironment::Native,
+        );
+        fs::remove_dir_all(
+            home.join(".products")
+                .join(relative.components().next().unwrap().as_os_str()),
+        )
+        .unwrap();
         assert_eq!(actual.unwrap(), product);
     }
 }

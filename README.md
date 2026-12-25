@@ -8,6 +8,7 @@ A deterministic **configure → build → lint → test** framework for Rust pro
 
 - Detects **BitBake, Cargo, Conan 2, CMake, Meson, Maven, Just, Make and Lean 4 (Lake)** projects.
 - Runs optional setup/configuration, required build, optional lint and optional tests.
+- Supports release validation followed by installation for Cargo, CMake and Meson.
 - Automatically runs commands inside a Pixi workspace when detected, independently of the build system.
 - Stops at the first failed stage; records skipped and unexecuted stages.
 - Optionally updates Git, Subversion, Mercurial, Bazaar or Pijul working copies before building.
@@ -28,7 +29,7 @@ cargo build --release
 ./target/release/build-wrapper --help
 ```
 
-Alternatively, use the included `Justfile` and `build.py` development helpers (see [Development](#development)).
+Alternatively, use the included `Justfile` (see [Development](#development)).
 
 ## Quick start
 
@@ -62,10 +63,33 @@ build-wrapper --project . --json
 The default pipeline is:
 
 ```text
-SETUP (optional) → BUILD (required) → LINT (optional) → TEST (optional)
+PREPARE (optional) → SETUP (optional) → BUILD (required) → LINT (optional) → TEST (optional)
 ```
 
 A failure stops subsequent stages. Missing optional commands are reported as `skipped`; stages not reached because of a failure are `not_run`.
+
+## Release build and installation
+
+```sh
+build-wrapper --install
+```
+
+This runs the full pipeline in release mode and adds an `install` stage
+only after successful setup, build, lint and tests (where supported).
+Cargo uses `cargo build --release`, `cargo clippy --release`,
+`cargo test --release`, then `cargo install --path . --target-dir <target>`
+(the install command defaults to release). CMake configures Release and
+uses `cmake --install`; Meson configures `--buildtype=release` and uses
+`meson install --no-rebuild`. CMake and Meson reconfigure the selected build
+directory in release mode, including existing configurations. Use a separate
+`--target` if you want to keep an existing debug configuration.
+
+Install commands use the same execution environment as the validation stages
+and the native installation destination. Installation is not attempted after
+a failure, and an installation failure is reported as a failed stage.
+`--install` is supported for Cargo, CMake and Meson only; it cannot be
+combined with `--configure`, `--recursive`, `--commands` or `--no-setup`.
+It can be combined with `--update` and `--cb`.
 
 ## Copy multiplexer scrollback to the clipboard
 
@@ -163,7 +187,7 @@ Git, SVN, Mercurial, Bazaar, then Pijul. `--update` is not combined with
 | Just | `Justfile` | — | `just build` | — | — |
 | Make | `Makefile` | — | `make` | — | — |
 
-When multiple project files exist, detection prefers **BitBake → Cargo → Lake → Conan → Meson → CMake → Maven → Just → Make**. Use `--system` to override this order.
+When multiple project files exist, detection prefers **BitBake → Cargo → Lake → Conan Python recipe → Meson → Conan text recipe → CMake → Maven → Just → Make**. A `conanfile.txt` alongside `meson.build` is treated as a Meson build with an additional Conan dependency-preparation stage. Use `--system` to override this order.
 
 The default output directory is `build` for Conan, CMake, Meson and Make, and `target` for Just and Maven; Lean uses `.lake/build`. Cargo resolves its actual target directory using `cargo metadata --no-deps --format-version=1` and reads `target_directory` in Rust with serde_json. The query runs in the project directory and in the same execution environment as the build (including Pixi), honoring Cargo workspace roots, `CARGO_TARGET_DIR` and Cargo configuration. If metadata fails or is invalid the CLI reports the error instead of guessing a path. Explicit `--target DIR` and selected isolated directories take precedence and bypass the probe. Relative target overrides are resolved under the project directory. BitBake uses its initialized build directory instead.
 
@@ -185,6 +209,8 @@ Pixi is an environment provider, not a build system. A project with both
 but every configured build pipeline stage runs under Pixi. The optional VC update runs on the host first. You can run `build-wrapper`
 directly from the project directory without first activating Pixi.
 
+The optional `--pixi-manifest FILE` selects a manifest explicitly, including one outside the project tree, and makes recursive projects use that manifest. It conflicts with `--environment native`.
+
 The CLI looks in the project directory and its ancestors for the nearest
 `pixi.toml` or `pyproject.toml` containing a Pixi configuration under
 `tool.pixi`. A regular Python manifest alone does not enable Pixi.
@@ -196,6 +222,7 @@ markers are unchanged.
 build-wrapper                          # auto-detect build system and Pixi
 build-wrapper --system meson
 build-wrapper --pixi-env dev           # named Pixi environment
+build-wrapper --pixi-manifest /data/pixi/development/pixi.toml # shared Pixi workspace
 build-wrapper --environment pixi       # require a detected Pixi manifest
 build-wrapper --environment native     # do not invoke Pixi
 build-wrapper -r                       # resolve environment per project
@@ -231,7 +258,9 @@ For a Python recipe implementing a build method, the default stages are
 `conan install . --output-folder <target> --build=missing` followed by
 `conan build . --output-folder <target> --build=missing`. Conan itself may
 resolve dependencies again during build. The caller must install Conan 2 and
-provide a usable Conan profile (e.g. run `conan profile detect` explicitly).
+provide any explicitly selected custom profiles. For the full built-in
+pipeline, the wrapper checks for a default profile and detects it only
+if missing (see below). Configure-only mode remains a direct invocation.
 
 ```sh
 build-wrapper --system conan --target build
@@ -254,6 +283,61 @@ of a text-only recipe is rejected rather than reporting compilation success.
 Conan recipe layouts may choose locations below or outside the output folder;
 the wrapper does not promise complete build/cache isolation or change
 `CONAN_HOME`. Existing lockfiles are left to Conan.
+
+### Automatic profile initialization and local recipes
+
+For full built-in Conan builds and Meson projects with text-only Conan
+dependencies, the wrapper runs `conan profile list --format=json` and
+`conan profile detect` only if the default profile is absent. Existing
+profiles are preserved; `--force` is never used. Profile checks, detection
+and all recipe exports run inside the same selected Pixi/native environment
+as the build and respect Conan's effective cache and configuration.
+
+A project may declare local recipe directories in its root
+`build-wrapper.toml`:
+
+```toml
+[conan]
+local_recipes = ["conan-recipes/xilinx"]
+```
+
+Directories must be inside the project and contain a `conanfile.py`.
+The wrapper runs `conan export` for each entry, in declaration order,
+on every full build so changed recipe revisions are registered. No specific
+vendor or recipe name is built into the wrapper. A failed profile check,
+profile detection or recipe export stops all subsequent stages; JSON reports
+include `profile_check`, `profile_detect` (skipped if present) and one
+`recipe_export` per declared recipe.
+
+### Meson with text-only Conan dependencies
+
+When `meson.build` and `conanfile.txt` coexist (without a
+`conanfile.py`), the wrapper selects **Meson** and adds a mandatory
+**Prepare** stage:
+
+```text
+conan install . --output-folder build --build=missing
+meson setup build --native-file build/conan_meson_native.ini
+meson compile -C build
+meson test -C build --no-rebuild --print-errorlogs
+```
+
+The `MesonToolchain` Conan generator must be declared in `conanfile.txt`.
+Conan preparation runs even if the existing Meson setup marker allows the
+setup stage to be skipped, ensuring dependency generators are refreshed.
+A failed Conan install stops the build, and the report records the failure
+as `prepare`. Declare required local recipes as described above;
+remote dependencies and any vendor archives must still be available. For executables
+delivered by Conan's `VirtualBuildEnv`, ensure Conan's generated environment
+is activated by the caller/Pixi activation scripts; this wrapper does not
+source arbitrary shell scripts. Use `--target target` to reuse an existing
+Meson output directory instead of the default `build`.
+
+`--configure` for the combined profile is rejected because a single
+configure-only command cannot represent both dependency installation and
+Meson setup. To install dependencies only, use
+`--system conan --configure`. A standalone `conanfile.txt` remains
+a Conan-only dependency project and cannot falsely report a build success.
 
 ## BitBake / Yocto projects
 
@@ -366,7 +450,7 @@ The `--` separates wrapper options from the underlying build-system arguments. `
 ```text
 build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
               [--commands FILE.json] [--setup auto|always|never]
-              [--environment auto|native|pixi] [--pixi-env NAME]
+              [--environment auto|native|pixi] [--pixi-env NAME] [--pixi-manifest FILE]
               [--update [REMOTE]] [--vc-system SYSTEM]
               [--cb [--mux-system SYSTEM]]
               [--configure-arg ARG] [--configure -- ARGS...]
@@ -383,6 +467,7 @@ build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
 | `--vc-system SYSTEM` | Override VC detection for `--update` |
 | `--environment MODE` | Select `auto` (default), `native`, or require `pixi` |
 | `--pixi-env NAME` | Select a named Pixi environment (requires a Pixi manifest) |
+| `--pixi-manifest FILE` | Use a specific Pixi manifest, including one outside the project tree |
 | `--target DIR` | Override the build/output directory |
 | `--recipe RECIPE` | BitBake recipe or image (repeatable) |
 | `--test-task TASK` | Optional BitBake test task |
@@ -517,17 +602,28 @@ The existing `aiagents` adapter still uses a separate setup workflow and disable
 
 ## Development
 
-The repository includes a `Justfile` and `build.py`, migrated and adapted from `aiagents`.
+The repository uses a `Justfile` to invoke Cargo directly. The default task
+formats the Rust sources, builds, runs strict Clippy checks, and executes tests.
 
 ```sh
+just           # same as just build
 just build
-just test
-just lint
-just build-release
-just install
+just install   # release build and installation into Cargo's bin directory
 ```
 
-Other available tasks include `just pull` and `just rbuild`, which use the Git remote named `github` and may rebase the current branch. Review your working tree before running them. A normal `just build` does not pull or change Git history.
+The build and install tasks do not pull or change Git history.
+Python 3 is used by the Justfile to resolve Cargo's target directory.
+
+Additional tasks:
+
+| Task | Purpose |
+| --- | --- |
+| `just cover-setup` | Install cargo-llvm-cov and LLVM tools |
+| `just cover` | Generate HTML coverage |
+| `just cover-lcov` | Generate LCOV coverage in the Cargo target directory |
+| `just cover-text` | Print coverage results |
+| `just clean` | Clean build-wrapper artifacts |
+| `just clean-all` | Clean the Cargo target directory |
 
 Run checks directly with Cargo:
 

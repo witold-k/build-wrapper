@@ -182,7 +182,12 @@ mod unix {
             assert!(stdout.starts_with(&format!("active\n{}\n{action}\n", component.display())));
         }
         assert_eq!(report["stages"][2]["status"], "skipped");
-        assert!(report["stages"][3]["stdout"].as_str().unwrap().contains("--no-rebuild\n"));
+        assert!(
+            report["stages"][3]["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("--no-rebuild\n")
+        );
         let info = component.join("build/meson-info/intro-targets.json");
         fs::write(&info, r#"[{"name":"lint"}]"#).unwrap();
         let output = invoke(&component, &bin, &["--pixi-env", "dev", "--json"]);
@@ -190,7 +195,10 @@ mod unix {
         let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         let lint = &report["stages"][2];
         assert_eq!(lint["status"], "succeeded");
-        assert_eq!(lint["command"]["program"], bin.join("pixi").to_str().unwrap());
+        assert_eq!(
+            lint["command"]["program"],
+            bin.join("pixi").to_str().unwrap()
+        );
         assert!(lint["stdout"].as_str().unwrap().ends_with("lint\n"));
         fs::write(&info, "invalid json").unwrap();
         let output = invoke(&component, &bin, &["--json"]);

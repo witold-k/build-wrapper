@@ -86,14 +86,14 @@ impl MuxSystem {
         // focused. Zellij targets the invoking/focused pane through its API.
         if self != Self::Zellij
             && let Ok(pane) = env::var("TMUX_PANE")
-            && pane.strip_prefix('%').is_some_and(|id| {
-                !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
-            })
+            && pane
+                .strip_prefix('%')
+                .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
         {
             command.args.extend(["-t".to_owned(), pane]);
         }
-        let working_dir = env::current_dir()
-            .map_err(|e| format!("cannot determine working directory: {e}"))?;
+        let working_dir =
+            env::current_dir().map_err(|e| format!("cannot determine working directory: {e}"))?;
         let output = crate::process::execute(&command, &working_dir)
             .map_err(|e| format!("cannot run {}: {e}", command.program))?;
         if !output.status.success() {
@@ -123,11 +123,23 @@ mod tests {
     fn recognizes_nested_and_compatible_multiplexers() {
         assert_eq!(detect(&[]), None);
         assert_eq!(detect(&[("TMUX", "")]), None);
-        assert_eq!(detect(&[("TMUX", "/tmp/tmux-100/default,5,0")]), Some(MuxSystem::Tmux));
-        assert_eq!(detect(&[("TMUX", "/tmp/rmux-100/default,5,0")]), Some(MuxSystem::Rmux));
+        assert_eq!(
+            detect(&[("TMUX", "/tmp/tmux-100/default,5,0")]),
+            Some(MuxSystem::Tmux)
+        );
+        assert_eq!(
+            detect(&[("TMUX", "/tmp/rmux-100/default,5,0")]),
+            Some(MuxSystem::Rmux)
+        );
         assert_eq!(detect(&[("RMUX_SESSION", "work")]), Some(MuxSystem::Rmux));
-        assert_eq!(detect(&[("TMUX", "socket"), ("ZELLIJ", "0")]), Some(MuxSystem::Zellij));
-        assert_eq!(detect(&[("TMUX", "socket"), ("PSMUX_SESSION", "work")]), Some(MuxSystem::Psmux));
+        assert_eq!(
+            detect(&[("TMUX", "socket"), ("ZELLIJ", "0")]),
+            Some(MuxSystem::Zellij)
+        );
+        assert_eq!(
+            detect(&[("TMUX", "socket"), ("PSMUX_SESSION", "work")]),
+            Some(MuxSystem::Psmux)
+        );
         assert_eq!(MuxSystem::parse("pmux"), Some(MuxSystem::Psmux));
         assert_eq!(MuxSystem::parse("not-a-mux"), None);
     }
@@ -135,8 +147,14 @@ mod tests {
     #[test]
     fn uses_full_scrollback_with_native_cli() {
         for system in [MuxSystem::Tmux, MuxSystem::Rmux, MuxSystem::Psmux] {
-            assert_eq!(system.capture_command().args.join(" "), "capture-pane -p -S -");
+            assert_eq!(
+                system.capture_command().args.join(" "),
+                "capture-pane -p -S -"
+            );
         }
-        assert_eq!(MuxSystem::Zellij.capture_command().args.join(" "), "action dump-screen --full");
+        assert_eq!(
+            MuxSystem::Zellij.capture_command().args.join(" "),
+            "action dump-screen --full"
+        );
     }
 }

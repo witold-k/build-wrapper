@@ -8,10 +8,15 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
     Update,
+    ProfileCheck,
+    ProfileDetect,
+    RecipeExport,
+    Prepare,
     Setup,
     Build,
     Lint,
     Test,
+    Install,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

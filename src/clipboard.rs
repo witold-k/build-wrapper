@@ -21,7 +21,10 @@ fn candidates() -> Vec<ClipboardCandidate> {
     {
         let mut result = Vec::new();
         if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty()) {
-            result.push(("wl-copy", &["--type", "text/plain;charset=utf-8"] as &[&str]));
+            result.push((
+                "wl-copy",
+                &["--type", "text/plain;charset=utf-8"] as &[&str],
+            ));
         }
         if std::env::var_os("DISPLAY").is_some_and(|s| !s.is_empty()) {
             result.push(("xclip", &["-selection", "clipboard"] as &[&str]));
@@ -31,7 +34,10 @@ fn candidates() -> Vec<ClipboardCandidate> {
         // clipboard backend is still available. Try all, but report failures.
         if result.is_empty() {
             result.extend([
-                ("wl-copy", &["--type", "text/plain;charset=utf-8"] as &[&str]),
+                (
+                    "wl-copy",
+                    &["--type", "text/plain;charset=utf-8"] as &[&str],
+                ),
                 ("xclip", &["-selection", "clipboard"] as &[&str]),
                 ("xsel", &["--clipboard", "--input"] as &[&str]),
             ]);
@@ -47,7 +53,11 @@ fn copy_with(program: &str, args: &[&str], text: &str) -> io::Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    let write_result = child.stdin.take().expect("piped stdin").write_all(text.as_bytes());
+    let write_result = child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(text.as_bytes());
     // Drop stdin after writing: clipboard tools consume data until EOF.
     if let Err(error) = write_result {
         let _ = child.kill();

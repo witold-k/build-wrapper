@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use build_wrapper::{BltRunner, BuildCommands, BuildSystem, CommandSpec, SetupMode, Stage, StageStatus};
+use build_wrapper::{
+    BltRunner, BuildCommands, BuildSystem, CommandSpec, SetupMode, Stage, StageStatus,
+};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,7 +20,9 @@ impl TempProject {
     }
 }
 impl Drop for TempProject {
-    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 #[test]
@@ -47,8 +51,13 @@ fn detects_supported_build_systems_and_prioritizes_cargo() {
 fn profiles_cover_all_original_build_systems() {
     let root = PathBuf::from("/tmp/example");
     for system in [
-        BuildSystem::Cargo, BuildSystem::Cmake, BuildSystem::Just, BuildSystem::Lake,
-        BuildSystem::Make, BuildSystem::Maven, BuildSystem::Meson,
+        BuildSystem::Cargo,
+        BuildSystem::Cmake,
+        BuildSystem::Just,
+        BuildSystem::Lake,
+        BuildSystem::Make,
+        BuildSystem::Maven,
+        BuildSystem::Meson,
     ] {
         assert!(system.commands(&root, &root.join("build")).build.is_some());
     }
@@ -60,7 +69,6 @@ fn profiles_cover_all_original_build_systems() {
     assert_eq!(cmake.test.unwrap().program, "ctest");
 }
 
-
 #[test]
 fn lean_lake_profile_and_aliases() {
     assert_eq!(BuildSystem::parse("lean"), Some(BuildSystem::Lake));
@@ -69,9 +77,15 @@ fn lean_lake_profile_and_aliases() {
     fs::write(project.0.join("lakefile.toml"), "name = \"example\"").unwrap();
     assert_eq!(BuildSystem::detect(&project.0), Some(BuildSystem::Lake));
     let system = BuildSystem::Lake;
-    assert_eq!(system.default_target_dir(&project.0), PathBuf::from(".lake/build"));
+    assert_eq!(
+        system.default_target_dir(&project.0),
+        PathBuf::from(".lake/build")
+    );
     let commands = system.commands(&project.0, &system.default_target_dir(&project.0));
-    assert_eq!(commands.build.unwrap(), CommandSpec::new("lake").args(["build"]));
+    assert_eq!(
+        commands.build.unwrap(),
+        CommandSpec::new("lake").args(["build"])
+    );
     assert!(commands.setup.is_none());
     assert!(commands.lint.is_none());
     assert!(commands.test.is_none());
@@ -114,9 +128,16 @@ mod unix_tests {
         let report = BltRunner::new(&project.0, commands).run().unwrap();
         assert!(report.succeeded());
         assert_eq!(report.stages.len(), 4);
-        assert_eq!(report.stages.iter().map(|s| s.stage).collect::<Vec<_>>(),
-            vec![Stage::Setup, Stage::Build, Stage::Lint, Stage::Test]);
-        assert!(report.stages.iter().all(|s| s.status == StageStatus::Succeeded));
+        assert_eq!(
+            report.stages.iter().map(|s| s.stage).collect::<Vec<_>>(),
+            vec![Stage::Setup, Stage::Build, Stage::Lint, Stage::Test]
+        );
+        assert!(
+            report
+                .stages
+                .iter()
+                .all(|s| s.status == StageStatus::Succeeded)
+        );
         assert_eq!(report.stages[1].stdout, "build");
         assert_eq!(report.stages[1].stderr, "err");
         assert_eq!(report.stages[1].exit_code, Some(0));
@@ -155,7 +176,9 @@ mod unix_tests {
         assert_eq!(report.stages[3].status, StageStatus::Skipped);
 
         let commands = BuildCommands {
-            build: Some(CommandSpec::new("nonexistent-build-wrapper-test-executable-xyz")),
+            build: Some(CommandSpec::new(
+                "nonexistent-build-wrapper-test-executable-xyz",
+            )),
             ..Default::default()
         };
         let report = BltRunner::new(&project.0, commands).run().unwrap();
@@ -167,7 +190,11 @@ mod unix_tests {
     #[test]
     fn missing_build_command_is_an_error() {
         let project = TempProject::new();
-        assert!(BltRunner::new(&project.0, BuildCommands::default()).run().is_err());
+        assert!(
+            BltRunner::new(&project.0, BuildCommands::default())
+                .run()
+                .is_err()
+        );
     }
 
     #[test]
@@ -205,13 +232,11 @@ mod unix_tests {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(1));
-        let report: build_wrapper::RunReport =
-            serde_json::from_slice(&output.stdout).unwrap();
+        let report: build_wrapper::RunReport = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report.first_failure().unwrap().stage, Stage::Build);
         assert_eq!(report.first_failure().unwrap().exit_code, Some(9));
         assert_eq!(report.first_failure().unwrap().stdout, "cli");
     }
-
 
     #[test]
     fn setup_auto_runs_only_when_marker_is_missing() {
@@ -232,7 +257,10 @@ mod unix_tests {
         assert!(second.succeeded());
         assert_eq!(second.stages[0].status, StageStatus::Skipped);
         runner.setup_mode = SetupMode::Always;
-        assert_eq!(runner.run().unwrap().stages[0].status, StageStatus::Succeeded);
+        assert_eq!(
+            runner.run().unwrap().stages[0].status,
+            StageStatus::Succeeded
+        );
         runner.setup_mode = SetupMode::Never;
         assert_eq!(runner.run().unwrap().stages[0].status, StageStatus::Skipped);
     }
@@ -241,16 +269,24 @@ mod unix_tests {
     fn configuration_markers_and_arguments_are_system_specific() {
         let project = TempProject::new();
         let root = &project.0;
-        let cmake_marker = BuildSystem::Cmake.setup_marker(root, &PathBuf::from("build")).unwrap();
+        let cmake_marker = BuildSystem::Cmake
+            .setup_marker(root, &PathBuf::from("build"))
+            .unwrap();
         assert_eq!(cmake_marker, root.join("build/CMakeCache.txt"));
-        let meson_marker = BuildSystem::Meson.setup_marker(root, &PathBuf::from("build")).unwrap();
+        let meson_marker = BuildSystem::Meson
+            .setup_marker(root, &PathBuf::from("build"))
+            .unwrap();
         assert_eq!(meson_marker, root.join("build/meson-private/coredata.dat"));
-        assert!(BuildSystem::Cargo.setup_marker(root, &PathBuf::from("target")).is_none());
+        assert!(
+            BuildSystem::Cargo
+                .setup_marker(root, &PathBuf::from("target"))
+                .is_none()
+        );
         let options = vec!["-DCMAKE_BUILD_TYPE=Debug".to_owned()];
-        let cmake = BuildSystem::Cmake.commands_with_config_args(root, &PathBuf::from("build"), &options);
+        let cmake =
+            BuildSystem::Cmake.commands_with_config_args(root, &PathBuf::from("build"), &options);
         assert!(cmake.setup.unwrap().args.contains(&options[0]));
     }
-
 
     #[test]
     fn cli_manual_configure_runs_setup_without_build() {
@@ -263,11 +299,18 @@ mod unix_tests {
         };
         fs::write(&config, serde_json::to_string(&commands).unwrap()).unwrap();
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_build-wrapper"))
-            .arg("--project").arg(&project.0)
-            .arg("--commands").arg(&config)
+            .arg("--project")
+            .arg(&project.0)
+            .arg("--commands")
+            .arg(&config)
             .arg("--configure")
-            .output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(output.stdout, b"configured");
         assert!(!project.0.join("build_must_not_run").exists());
     }
@@ -282,10 +325,13 @@ mod unix_tests {
         };
         fs::write(&config, serde_json::to_string(&commands).unwrap()).unwrap();
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_build-wrapper"))
-            .arg("--project").arg(&project.0)
-            .arg("--commands").arg(&config)
+            .arg("--project")
+            .arg(&project.0)
+            .arg("--commands")
+            .arg(&config)
             .arg("--configure")
-            .output().unwrap();
+            .output()
+            .unwrap();
         assert_eq!(output.status.code(), Some(2));
     }
 
@@ -298,6 +344,11 @@ mod unix_tests {
         let json = serde_json::to_string(&commands).unwrap();
         let parsed: BuildCommands = serde_json::from_str(&json).unwrap();
         let project = TempProject::new();
-        assert!(BltRunner::new(&project.0, parsed).run().unwrap().succeeded());
+        assert!(
+            BltRunner::new(&project.0, parsed)
+                .run()
+                .unwrap()
+                .succeeded()
+        );
     }
 }

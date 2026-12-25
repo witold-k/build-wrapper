@@ -5,40 +5,15 @@ target_dir := `cargo metadata --no-deps --format-version=1 | python3 -c 'import 
 
 default: build
 
-pull:
-    python3 build.py github_pull
-
 build:
-    python3 build.py build-debug
-
-build-release:
-    python3 build.py build-release
-
-gbuild: pull build
-
-rbuild: pull build-release install
-
-test:
-    python3 build.py test
-
-check:
-    python3 build.py build-debug
-
-fmt:
     cargo fmt --all
-
-fmt-check:
-    cargo fmt --all --check
-
-lint:
+    cargo build
     cargo clippy --all-targets -- -D warnings
+    cargo test
 
 install:
     cargo build --release
     cargo install --path .
-
-run *args:
-    cargo run -- {{args}}
 
 cover-setup:
     cargo install cargo-llvm-cov

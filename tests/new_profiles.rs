@@ -159,7 +159,11 @@ mod cli {
     fn conan_cli_configure_and_build() {
         let project = Project::new();
         fs::write(project.0.join("conanfile.txt"), "").unwrap();
-        let bin = fake_tool(&project, "conan", "printf '%s\\n' \"$@\"");
+        let bin = fake_tool(
+            &project,
+            "conan",
+            r#"if [ "$1" = profile ]; then printf '["default"]'; else printf '%s\n' "$@"; fi"#,
+        );
         assert_eq!(run(&project, &bin, &[]).status.code(), Some(2));
         let output = run(
             &project,
@@ -183,9 +187,84 @@ mod cli {
         );
         assert!(output.status.success(), "{:?}", output);
         let report: RunReport = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(report.stages[0].stdout.starts_with("install\n"));
-        assert!(report.stages[1].stdout.starts_with("build\n"));
-        assert!(report.stages[1].stdout.ends_with("-pr:h\nmy profile\n"));
+        assert_eq!(report.stages[0].stage, Stage::ProfileCheck);
+        assert_eq!(report.stages[1].status, StageStatus::Skipped);
+        let setup = report
+            .stages
+            .iter()
+            .find(|s| s.stage == Stage::Setup)
+            .unwrap();
+        let build = report
+            .stages
+            .iter()
+            .find(|s| s.stage == Stage::Build)
+            .unwrap();
+        assert!(setup.stdout.starts_with("install\n"));
+        assert!(build.stdout.starts_with("build\n"));
+        assert!(build.stdout.ends_with("-pr:h\nmy profile\n"));
+    }
+
+    #[test]
+    fn release_install_reconfigures_cmake_and_meson() {
+        for system in [BuildSystem::Cmake, BuildSystem::Meson] {
+            let project = Project::new();
+            let target = project.0.join("build");
+            let bin = match system {
+                BuildSystem::Cmake => {
+                    fs::write(project.0.join("CMakeLists.txt"), "").unwrap();
+                    fs::create_dir(&target).unwrap();
+                    fs::write(target.join("CMakeCache.txt"), "").unwrap();
+                    fake_tool(&project, "ctest", "printf '%s\n' \"$@\"");
+                    fake_tool(&project, "cmake", "printf '%s\n' \"$@\"")
+                }
+                BuildSystem::Meson => {
+                    fs::write(project.0.join("meson.build"), "").unwrap();
+                    fs::create_dir_all(target.join("meson-private")).unwrap();
+                    fs::create_dir_all(target.join("meson-info")).unwrap();
+                    fs::write(target.join("meson-private/coredata.dat"), "").unwrap();
+                    fs::write(
+                        target.join("meson-info/intro-targets.json"),
+                        r#"[{"name":"lint"}]"#,
+                    )
+                    .unwrap();
+                    fake_tool(&project, "meson", "printf '%s\n' \"$@\"")
+                }
+                _ => unreachable!(),
+            };
+            let output = run(&project, &bin, &["--install"]);
+            assert!(output.status.success(), "{output:?}");
+            let report: RunReport = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report.stages[0].stage, Stage::Setup);
+            assert_eq!(report.stages[0].status, StageStatus::Succeeded);
+            let install = report.stages.last().unwrap();
+            assert_eq!(install.stage, Stage::Install);
+            assert_eq!(install.status, StageStatus::Succeeded);
+            match system {
+                BuildSystem::Cmake => {
+                    assert!(
+                        report.stages[0]
+                            .stdout
+                            .contains("-DCMAKE_BUILD_TYPE=Release")
+                    );
+                    assert!(report.stages[3].stdout.contains("-C\nRelease\n"));
+                    assert!(install.stdout.starts_with("--install\n"));
+                }
+                BuildSystem::Meson => {
+                    assert!(report.stages[0].stdout.contains("--buildtype=release"));
+                    assert!(report.stages[0].stdout.contains("--reconfigure"));
+                    assert_eq!(report.stages[2].status, StageStatus::Succeeded);
+                    assert!(install.stdout.starts_with("install\n"));
+                    assert!(install.stdout.contains("--no-rebuild"));
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                run(&project, &bin, &["--install", "--no-setup"])
+                    .status
+                    .code(),
+                Some(2)
+            );
+        }
     }
 
     #[test]
