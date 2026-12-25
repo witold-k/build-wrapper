@@ -11,6 +11,7 @@ A deterministic **configure → build → lint → test** framework for Rust pro
 - Automatically runs commands inside a Pixi workspace when detected, independently of the build system.
 - Stops at the first failed stage; records skipped and unexecuted stages.
 - Optionally updates Git, Subversion, Mercurial, Bazaar or Pijul working copies before building.
+- Copies the active tmux, Zellij, rmux or psmux pane and scrollback to the desktop clipboard with `--cb`.
 - Supports **automatic**, **forced** and **disabled** configuration.
 - Supports **manual configure-only execution**, forwarding arguments to the underlying build system.
 - Exposes the same command profiles and execution results through the CLI and Rust API.
@@ -65,6 +66,46 @@ SETUP (optional) → BUILD (required) → LINT (optional) → TEST (optional)
 ```
 
 A failure stops subsequent stages. Missing optional commands are reported as `skipped`; stages not reached because of a failure are `not_run`.
+
+## Copy multiplexer scrollback to the clipboard
+
+Run `build-wrapper --cb` inside a supported terminal multiplexer to copy
+the current pane **including full scrollback** to the desktop clipboard,
+like `cptx -b` in [console-tools](https://github.com/witold-k/console-tools).
+
+```sh
+build-wrapper --cb
+build-wrapper --cb --mux-system rmux
+```
+
+Used alone, this copies without building. Combined with other options (including
+`--update`, `--recursive`, `--configure` or `--json`), it copies the pane
+after execution, including on failure. Clipboard errors go to stderr and
+preserve an existing nonzero exit code; otherwise they return exit code 2.
+JSON stdout remains unchanged.
+
+| Multiplexer | Detection | Capture command |
+| --- | --- | --- |
+| tmux | `TMUX` | `tmux capture-pane -p -S -` |
+| Zellij | `ZELLIJ` / `ZELLIJ_SESSION_NAME` | `zellij action dump-screen --full` |
+| rmux | `RMUX_SESSION`, `RMUX_PANE` or recognizable `TMUX` socket | `rmux capture-pane -p -S -` |
+| psmux | `PSMUX_SESSION` (takes precedence over `TMUX`) | `psmux capture-pane -p -S -` |
+
+If rmux only exports a tmux-compatible `TMUX` value that cannot be
+distinguished from tmux, specify `--mux-system rmux`; no arbitrary running
+multiplexer is guessed. In nested environments, explicit selection is
+available. Capture uses the selected multiplexer’s native CLI, and
+any missing executable, failed capture or non-UTF-8 pane text is an error.
+
+For tmux-compatible multiplexers, a valid `TMUX_PANE` is passed as an explicit target to avoid capturing another client's focused pane.
+
+Clipboard behavior follows console-tools: Wayland uses `wl-copy`; X11
+tries `xclip` then `xsel`. With both displays available, a failed Wayland
+backend can fall back to X11. With neither display variable, available
+backends are probed in that order. On macOS, `pbcopy` is used; on Windows,
+`powershell.exe` and `Set-Clipboard`. The complete text is sent once via
+stdin; clipboard subprocess output is not captured because X11 clipboard
+owners may fork and retain open descriptors.
 
 ## Version-control updates
 
@@ -327,6 +368,7 @@ build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
               [--commands FILE.json] [--setup auto|always|never]
               [--environment auto|native|pixi] [--pixi-env NAME]
               [--update [REMOTE]] [--vc-system SYSTEM]
+              [--cb [--mux-system SYSTEM]]
               [--configure-arg ARG] [--configure -- ARGS...]
               [--no-setup] [--recipe RECIPE] [--test-task TASK] [--json]
 ```
@@ -336,6 +378,8 @@ build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
 | `--project DIR` | Project root; defaults to `.` |
 | `--system SYSTEM` | Select `bitbake`, `cargo`, `conan`, `cmake`, `meson`, `maven`, `just`, `make`, `lake` or `lean` |
 | `--update [REMOTE]` | Update the repository before build/lint/test, optionally overriding the remote |
+| `--cb` | Copy pane and scrollback after execution, or copy only when used alone |
+| `--mux-system SYSTEM` | Override multiplexer detection for `--cb` (tmux, zellij, rmux, psmux) |
 | `--vc-system SYSTEM` | Override VC detection for `--update` |
 | `--environment MODE` | Select `auto` (default), `native`, or require `pixi` |
 | `--pixi-env NAME` | Select a named Pixi environment (requires a Pixi manifest) |

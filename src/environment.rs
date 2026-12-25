@@ -71,8 +71,7 @@ impl ExecutionEnvironment {
             } else if pyproject.is_file() {
                 let contents = fs::read_to_string(&pyproject)
                     .map_err(|err| format!("cannot read {}: {err}", pyproject.display()))?;
-                let toml: toml::Value = contents
-                    .parse()
+                let toml: toml::Table = toml::from_str(&contents)
                     .map_err(|err| format!("invalid {}: {err}", pyproject.display()))?;
                 toml.get("tool")
                     .and_then(|tool| tool.get("pixi"))

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use build_wrapper::{BltRunner, BuildCommands, BuildConfig, BuildSystem, EnvironmentMode, ExecutionEnvironment, SetupMode, Stage, StageResult, StageStatus, VcSystem, RunReport};
+use build_wrapper::{BltRunner, BuildCommands, BuildConfig, BuildSystem, EnvironmentMode, ExecutionEnvironment, SetupMode, Stage, StageResult, StageStatus, VcSystem, MuxSystem, RunReport};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -35,6 +35,13 @@ OPTIONS:
 
     --vc-system SYSTEM
         Override VC detection for --update: git, svn, mercurial, bazaar, pijul.
+
+    --cb
+        Copy the current multiplexer pane and full scrollback to the clipboard.
+        Alone: copy only. With other options: copy after execution, even on failure.
+
+    --mux-system SYSTEM
+        Override --cb detection: tmux, zellij, rmux, psmux.
 
     --environment MODE
         Execution environment: auto (default), native, or pixi.
@@ -88,6 +95,8 @@ EXAMPLES:
     build-wrapper
     build-wrapper --project ./my-project
     build-wrapper --update github
+    build-wrapper --cb
+    build-wrapper --cb --mux-system rmux
     build-wrapper --system cmake --setup always
     build-wrapper --configure -- -DCMAKE_BUILD_TYPE=Release
     build-wrapper -r
@@ -106,10 +115,13 @@ fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Str
     args.next().ok_or_else(|| format!("missing value for {flag}"))
 }
 
-fn run() -> Result<bool, String> {
+fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
     let mut project = PathBuf::from(".");
     let mut system_name = None;
     let mut vc_system_name = None;
+    let mut mux_system_name = None;
+    let mut clipboard_only = false;
+    let mut clipboard_conflict = false;
     let mut update: Option<Option<String>> = None;
     let mut target = None;
     let mut command_file = None;
@@ -126,7 +138,17 @@ fn run() -> Result<bool, String> {
     let mut project_explicit = false;
     let mut args = env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
+        if !matches!(arg.as_str(), "--cb" | "--mux-system" | "--help" | "-h") {
+            clipboard_conflict = true;
+        }
         match arg.as_str() {
+            "--cb" => {
+                if clipboard_only {
+                    return Err("duplicate --cb option".into());
+                }
+                clipboard_only = true;
+            }
+            "--mux-system" => mux_system_name = Some(take_value(&mut args, &arg)?),
             "--project" => {
                 project_explicit = true;
                 project = PathBuf::from(take_value(&mut args, &arg)?);
@@ -203,6 +225,17 @@ fn run() -> Result<bool, String> {
     }
     if update.is_some() && (configure_only || recursive.is_some()) {
         return Err("--update runs the full build pipeline and cannot be combined with --configure or --recursive".into());
+    }
+    if clipboard_only {
+        let mux = mux_system_name.as_deref().map(|name| {
+            MuxSystem::parse(name).ok_or_else(|| format!("unsupported multiplexer: {name}"))
+        }).transpose()?;
+        *clipboard = Some(mux);
+        if !clipboard_conflict {
+            return Ok(true);
+        }
+    } else if mux_system_name.is_some() {
+        return Err("--mux-system requires --cb".into());
     }
     if let Some(root) = recursive {
         if project_explicit || system_name.is_some() || target.is_some()
@@ -501,13 +534,29 @@ fn run_recursive(root: &Path, setup_mode: SetupMode, json: bool, isolated: bool,
 }
 
 fn main() {
-    match run() {
-        Ok(true) => {}
-        Ok(false) => std::process::exit(1),
+    let mut clipboard = None;
+    let mut code = match run(&mut clipboard) {
+        Ok(true) => 0,
+        Ok(false) => 1,
         Err(err) => {
             eprintln!("{err}");
-            std::process::exit(2);
+            2
         }
+    };
+    if let Some(mux) = clipboard {
+        let result = mux.or_else(MuxSystem::detect)
+            .ok_or_else(|| "no active multiplexer detected; use --mux-system to select one".to_owned())
+            .and_then(MuxSystem::capture)
+            .and_then(|text| build_wrapper::clipboard::copy(&text));
+        if let Err(err) = result {
+            eprintln!("clipboard: {err}");
+            if code == 0 {
+                code = 2;
+            }
+        }
+    }
+    if code != 0 {
+        std::process::exit(code);
     }
 }
 
