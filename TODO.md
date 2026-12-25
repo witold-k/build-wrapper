@@ -78,3 +78,37 @@ For Buck2 and Bazel, require an appropriate target selection instead of blindly 
 ## Version control (separate from build systems)
 
 - [ ] Evaluate Sapling support.
+
+## Next milestone — Structured build diagnostics and aiagents integration
+
+After expanding build-system, language, environment and initialization support, implement a deterministic diagnostic layer for every supported profile before publication.
+
+### Unified JSON diagnostics
+
+- [ ] Extend the existing `--json` stage report with a versioned, language-independent diagnostic schema; preserve existing stage results and raw stdout/stderr.
+- [ ] Prefer native machine-readable compiler, linker, linter and test output where supported (e.g. Cargo/rustc, GCC/Clang for C/C++); implement tool-specific parsers for textual output where necessary.
+- [ ] Cover setup, build, lint and test failures across all supported build systems and languages, including nested tools, not just Rust.
+- [ ] Normalize severity, diagnostic code, message, tool, stage, target, file, line/column ranges, related locations, notes and suggested fixes when available.
+- [ ] Preserve provenance and distinguish native structured diagnostics, parsed text and unparsed output. Never fabricate missing locations or silently discard unknown errors.
+- [ ] Resolve workspace-relative paths and map container/PRoot paths back to host files; handle generated files, external dependencies and remote build diagnostics.
+- [ ] Keep normal CLI live output unchanged; JSON mode emits a valid structured report even on failure. Expose equivalent Rust library types.
+
+### Deterministic failure pre-analysis
+
+- [ ] Identify and group likely root diagnostics, secondary/cascading errors and affected targets without claiming certainty where evidence is incomplete.
+- [ ] Produce a ranked, deduplicated list of files aiagents should load to analyze and repair each failure, with reasons, source evidence, relevant ranges and confidence/uncertainty.
+- [ ] Use diagnostic locations, include/import chains, compiler dependency information, compilation databases, build manifests, linker inputs and test locations where available.
+- [ ] Include relevant headers, definitions, declarations, build configuration and dependency manifests, not only the file reporting the error.
+- [ ] Distinguish files to inspect from possible edit candidates; flag generated, external, missing or unmappable files. Bound context size and report unresolved dependencies.
+- [ ] Keep pre-analysis deterministic and implemented in Rust; no LLM calls, automatic edits or repair attempts in build-wrapper. aiagents owns semantic diagnosis and repair decisions.
+- [ ] Integrate the normalized report and file-selection hints into aiagents through the Rust API and/or JSON contract.
+- [ ] Add checked-in success/failure fixtures and Rust regression tests per toolchain, including C/C++ compiler and linker errors, Rust errors, lint/test failures, malformed diagnostics and container path mapping. Verify actual file-selection quality against expected evidence.
+
+## Publication milestone
+
+- [ ] Complete the planned build-system/language, environment and stub-generation scope, or explicitly document deferred integrations.
+- [ ] Complete structured diagnostics and deterministic pre-analysis; validate end-to-end handoff to aiagents on representative multi-language projects.
+- [ ] Stabilize and document the public Rust API, CLI and versioned JSON schema.
+- [ ] Validate supported toolchains with real integration tests, document limitations and installation requirements, and prepare crates.io release metadata and examples.
+- [ ] Publish only after explicit release approval.
+
