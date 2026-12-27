@@ -594,3 +594,164 @@ esac"#,
     let report: RunReport = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report.stages.last().unwrap().status, StageStatus::Failed);
 }
+
+#[cfg(unix)]
+#[test]
+fn conan_install_exports_release_package_only_after_successful_tests() {
+    for fail in ["none", "build", "test", "export-pkg"] {
+        let f = Fixture::new();
+        f.tools();
+        fs::remove_file(f.0.join("conanfile.txt")).unwrap();
+        fs::write(f.0.join("conanfile.py"), "").unwrap();
+        fs::write(f.0.join("pixi.toml"), "").unwrap();
+        fs::write(f.0.join("fail"), fail).unwrap();
+        f.write_executable(
+            "conan",
+            r#"test "$TEST_PIXI" = activated || exit 91
+case "$1" in
+profile) printf '["default"]'; exit 0 ;;
+export) exit 0 ;;
+install|build|export-pkg)
+    action=$1
+    printf '%s\n' "$action" >> calls
+    test "$2" = . && test "$3" = --output-folder || exit 90
+    target=$4
+    test "$target" = "$PWD/build/install-release" || exit 89
+    shift 4
+    case "$action" in
+        install|build) test "$1" = --build=missing || exit 88; shift ;;
+    esac
+    test "$#" = 4 && test "$1" = -o:h && test "$2" = 'fixture/*:shared=False' &&
+        test "$3" = -s:h && test "$4" = build_type=Release || exit 87
+    test "$action" != "$(cat fail)" || exit 86
+    if [ "$action" = build ]; then
+        mkdir -p "$target/meson/meson-info"
+        printf '[{"name":"fixture"}]' > "$target/meson/meson-info/intro-tests.json"
+    elif [ "$action" = export-pkg ]; then
+        test -f tested || exit 85
+    fi
+    ;;
+*) exit 84 ;;
+esac"#,
+        );
+        f.write_executable(
+            "meson",
+            r#"test "$TEST_PIXI" = activated || exit 91
+test "$1" = test && test "$2" = -C &&
+    test "$3" = "$PWD/build/install-release/meson" || exit 90
+printf 'test\n' >> calls
+test "$(cat fail)" != test || exit 89
+touch tested"#,
+        );
+        let output = f.run(&[
+            "--install",
+            "--configure-arg",
+            "-o:h",
+            "--configure-arg",
+            "fixture/*:shared=False",
+        ]);
+        let report: RunReport = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {output:?}"));
+        let install = report.stages.last().unwrap();
+        assert_eq!(install.stage, Stage::Install);
+        let calls = fs::read_to_string(f.0.join("calls")).unwrap();
+        let (expected, status) = match fail {
+            "none" => (
+                "install\nbuild\ntest\nexport-pkg\n",
+                StageStatus::Succeeded,
+            ),
+            "build" => ("install\nbuild\n", StageStatus::NotRun),
+            "test" => ("install\nbuild\ntest\n", StageStatus::NotRun),
+            _ => ("install\nbuild\ntest\nexport-pkg\n", StageStatus::Failed),
+        };
+        assert_eq!(calls, expected);
+        assert_eq!(install.status, status);
+        assert_eq!(output.status.success(), fail == "none", "{output:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn actual_conan_install_registers_a_package_for_a_consumer() {
+    for tool in ["conan", "meson", "ninja", "cc"] {
+        if !Command::new(tool)
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            eprintln!("skipping: {tool} unavailable");
+            return;
+        }
+    }
+    let f = Fixture::new();
+    f.tools();
+    for path in [
+        "conanfile.txt",
+        "build-wrapper.toml",
+        "bin/conan",
+        "bin/meson",
+    ] {
+        fs::remove_file(f.0.join(path)).unwrap();
+    }
+    fs::write(f.0.join("pixi.toml"), "").unwrap();
+    fs::write(
+        f.0.join("conanfile.py"),
+        r#"from conan import ConanFile
+from conan.tools.meson import Meson, MesonToolchain
+
+class Fixture(ConanFile):
+    name = "wrapper_fixture"
+    version = "1.0"
+    settings = "os", "arch", "compiler", "build_type"
+    package_type = "application"
+    exports_sources = "meson.build", "main.c"
+
+    def layout(self):
+        self.folders.build = "meson"
+        self.folders.generators = "generators"
+
+    def generate(self):
+        MesonToolchain(self).generate()
+
+    def build(self):
+        meson = Meson(self)
+        meson.configure()
+        meson.build()
+
+    def package(self):
+        Meson(self).install()
+"#,
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("meson.build"),
+        "project('fixture', 'c')\nprobe = executable('probe', 'main.c', install: true)\ntest('probe', probe)\n",
+    )
+    .unwrap();
+    fs::write(f.0.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+    let output = f.run(&["--install"]);
+    assert!(output.status.success(), "{output:?}");
+    let report: RunReport = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report.stages.iter().any(|stage| {
+            stage.stage == Stage::Test && stage.status == StageStatus::Succeeded
+        })
+    );
+    assert_eq!(report.stages.last().unwrap().status, StageStatus::Succeeded);
+
+    let consumer = f.0.join("consumer");
+    fs::create_dir(&consumer).unwrap();
+    let output = Command::new("conan")
+        .current_dir(&consumer)
+        .env("CONAN_HOME", f.0.join("conan-home"))
+        .args([
+            "install",
+            "--requires=wrapper_fixture/1.0",
+            "--no-remote",
+            "-s:h",
+            "build_type=Release",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}

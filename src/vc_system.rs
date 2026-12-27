@@ -70,7 +70,7 @@ impl VcSystem {
             );
         }
         let mut command = match self {
-            Self::Git => CommandSpec::new("git").args(["pull"]),
+            Self::Git => CommandSpec::new("git").args(["pull", "--prune"]),
             Self::Svn => {
                 if remote.is_some() {
                     return Err(
@@ -117,7 +117,28 @@ impl VcSystem {
     pub fn update(self, project: &Path, remote: Option<&str>, live: bool) -> StageResult {
         let start = Instant::now();
         let mut result = match self.update_command(project, remote) {
-            Ok(command) => process::execute_stage(Stage::Update, &command, project, live),
+            Ok(command) => {
+                // An explicit branch refspec limits the fetch, so pull --prune
+                // alone cannot remove unrelated stale remote-tracking refs.
+                let prune = remote.filter(|remote| {
+                    self == Self::Git && has_remote_fetch_refspec(project, remote)
+                });
+                if let Some(remote) = prune {
+                    let fetch = CommandSpec::new("git").args(["fetch", "--prune", remote]);
+                    let fetched = process::execute_stage(Stage::Update, &fetch, project, live);
+                    if fetched.status == StageStatus::Succeeded {
+                        let mut pulled =
+                            process::execute_stage(Stage::Update, &command, project, live);
+                        pulled.stdout.insert_str(0, &fetched.stdout);
+                        pulled.stderr.insert_str(0, &fetched.stderr);
+                        pulled
+                    } else {
+                        fetched
+                    }
+                } else {
+                    process::execute_stage(Stage::Update, &command, project, live)
+                }
+            }
             Err(error) => StageResult {
                 stage: Stage::Update,
                 status: StageStatus::Failed,
@@ -129,7 +150,55 @@ impl VcSystem {
                 error: Some(error),
             },
         };
+        if self == Self::Git {
+            let revision = match git_revision(project) {
+                Ok((branch, commit)) => {
+                    format!("## [BLT] Branch: {branch}\n## [BLT] Commit: {commit}\n")
+                }
+                Err(error) => format!("## [BLT] Git revision unavailable: {error}\n"),
+            };
+            if live {
+                eprint!("{revision}");
+            }
+            if !result.stderr.is_empty() && !result.stderr.ends_with('\n') {
+                result.stderr.push('\n');
+            }
+            result.stderr.push_str(&revision);
+        }
         result.duration_ms = start.elapsed().as_millis();
         result
     }
+}
+
+// Raw remote URLs (and named remotes without fetch mappings) have no
+// configured tracking refs to prune in a separate fetch.
+fn has_remote_fetch_refspec(project: &Path, remote: &str) -> bool {
+    let key = format!("remote.{remote}.fetch");
+    process::execute(
+        &CommandSpec::new("git").args(["config", "--get-all", key.as_str()]),
+        project,
+    )
+    .is_ok_and(|output| output.status.success())
+}
+
+fn git_revision(project: &Path) -> Result<(String, String), String> {
+    fn query(project: &Path, args: &[&str]) -> Result<String, String> {
+        let output = process::execute(
+            &CommandSpec::new("git").args(args.iter().copied()),
+            project,
+        )
+        .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim_end().to_owned());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim_end().to_owned())
+    }
+    let branch = query(project, &["branch", "--show-current"])?;
+    let commit = query(project, &["rev-parse", "--verify", "HEAD"])?;
+    let branch = if branch.is_empty() {
+        "(detached HEAD)".to_owned()
+    } else {
+        branch
+    };
+    Ok((branch, commit))
 }

@@ -76,7 +76,7 @@ OPTIONS:
 
     --configure-arg ARG
         Append an argument to CMake, Meson or Conan setup.
-        For Conan, shared arguments also reach the build command.
+        For Conan, shared arguments also reach the build and export-pkg commands.
         May be specified multiple times.
 
     --recipe RECIPE
@@ -87,7 +87,7 @@ OPTIONS:
 
     --install
         Build, lint and test in release mode, then install on success.
-        Supported: Cargo, CMake, Meson.
+        Supported: Cargo, CMake, Meson, Conan.
 
     --configure
         Run setup (including Conan preparation for Meson projects), without building.
@@ -401,7 +401,12 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
         {
             return Err("Conan builds require conanfile.py; for conanfile.txt use --configure or provide a native build via --commands".to_owned());
         }
-        let target = select_target(&project, system, target, isolated, &environment)?;
+        // Keep Conan release packaging separate from an existing debug build.
+        let release_target = install && system == BuildSystem::Conan && target.is_none();
+        let mut target = select_target(&project, system, target, isolated, &environment)?;
+        if release_target {
+            target = target.join("install-release");
+        }
         setup_marker = system.setup_marker(&project, &target);
         let mut config = BuildConfig::new(&project, target);
         config.setup_args = config_args;
@@ -682,6 +687,21 @@ fn release_install(
                 setup.args.push("--reconfigure".into());
             }
             Ok(CommandSpec::new("meson").args(["install", "-C", target_arg, "--no-rebuild"]))
+        }
+        BuildSystem::Conan => {
+            // Export the binaries just built and validated, rather than
+            // rebuilding them in the cache with conan create.
+            let release = ["-s:h", "build_type=Release"];
+            for cmd in [&mut commands.setup, &mut commands.build]
+                .into_iter()
+                .flatten()
+            {
+                cmd.args.extend(release.map(str::to_owned));
+            }
+            Ok(CommandSpec::new("conan")
+                .args(["export-pkg", ".", "--output-folder", target_arg])
+                .args(config.setup_args.clone())
+                .args(release))
         }
         _ => Err(format!("--install is not supported for {system:?}")),
     }

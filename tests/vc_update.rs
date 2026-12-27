@@ -61,7 +61,7 @@ fn detects_all_repository_types_and_uses_nearest_ancestor() {
 fn native_update_commands_preserve_vc_specific_semantics() {
     let project = Project::new();
     for (system, program, args) in [
-        (VcSystem::Git, "git", vec!["pull"]),
+        (VcSystem::Git, "git", vec!["pull", "--prune"]),
         (VcSystem::Svn, "svn", vec!["update"]),
         (VcSystem::Mercurial, "hg", vec!["pull", "--update"]),
         (VcSystem::Bazaar, "bzr", vec!["pull"]),
@@ -136,6 +136,7 @@ fn git_updates_current_branch_from_default_and_explicit_remote_then_builds() {
     git(&source, &["switch", "-c", "feature/update"]);
     fs::write(source.join("payload"), "old").unwrap();
     git(&source, &["commit", "-am", "feature"]);
+    git(&source, &["branch", "obsolete-default"]);
     git(
         &temp.0,
         &["clone", "-b", "feature/update", "source", "checkout"],
@@ -145,6 +146,9 @@ fn git_updates_current_branch_from_default_and_explicit_remote_then_builds() {
         &checkout,
         &["remote", "add", "github", source.to_str().unwrap()],
     );
+
+    git(&checkout, &["branch", "obsolete-default", "origin/obsolete-default"]);
+    git(&source, &["branch", "-D", "obsolete-default"]);
 
     // The Makefile did not exist before the update. Discovery must happen
     // after updating, otherwise no build system could be detected.
@@ -156,10 +160,35 @@ fn git_updates_current_branch_from_default_and_explicit_remote_then_builds() {
     assert!(output.status.success(), "{output:?}");
     let result = report(&output);
     assert_eq!(result.stages[0].stage, Stage::Update);
-    assert_eq!(result.stages[0].command.as_ref().unwrap().args, ["pull"]);
+    assert_eq!(
+        result.stages[0].command.as_ref().unwrap().args,
+        ["pull", "--prune"]
+    );
+    assert!(
+        git(&checkout, &["branch", "-r", "--list", "origin/obsolete-default"]).is_empty()
+    );
+    assert!(!git(&checkout, &["branch", "--list", "obsolete-default"]).is_empty());
+    let head = git(&source, &["rev-parse", "HEAD"]);
+    assert!(
+        result.stages[0]
+            .stderr
+            .contains("## [BLT] Branch: feature/update")
+    );
+    assert!(
+        result.stages[0]
+            .stderr
+            .contains(&format!("## [BLT] Commit: {head}"))
+    );
     assert_eq!(result.stages[2].stage, Stage::Build);
     assert_eq!(result.stages[2].stdout, "default-updated");
     assert!(result.succeeded());
+
+    git(&source, &["branch", "obsolete-explicit"]);
+    git(&checkout, &["fetch", "github"]);
+    git(&source, &["branch", "-D", "obsolete-explicit"]);
+    assert!(
+        !git(&checkout, &["branch", "-r", "--list", "github/obsolete-explicit"]).is_empty()
+    );
 
     // The explicit remote's default branch remains main. Only the current
     // feature branch should be requested; no branch switch is allowed.
@@ -174,7 +203,10 @@ fn git_updates_current_branch_from_default_and_explicit_remote_then_builds() {
     let result = report(&output);
     assert_eq!(
         result.stages[0].command.as_ref().unwrap().args,
-        ["pull", "github", "refs/heads/feature/update"]
+        ["pull", "--prune", "github", "refs/heads/feature/update"]
+    );
+    assert!(
+        git(&checkout, &["branch", "-r", "--list", "github/obsolete-explicit"]).is_empty()
     );
     assert_eq!(result.stages[2].stdout, "explicit-updated");
     assert_eq!(
@@ -185,6 +217,14 @@ fn git_updates_current_branch_from_default_and_explicit_remote_then_builds() {
         git(&checkout, &["rev-parse", "HEAD"]),
         git(&source, &["rev-parse", "HEAD"])
     );
+
+    // Even an up-to-date checkout reports the full revision in live mode.
+    let output = wrapper(&checkout, &["--update"]);
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let head = git(&checkout, &["rev-parse", "HEAD"]);
+    assert!(stderr.contains("## [BLT] Branch: feature/update"));
+    assert!(stderr.contains(&format!("## [BLT] Commit: {head}")));
 
     // Pull in a Pixi manifest, then resolve the newly introduced environment.
     // The host Git command itself must not be wrapped in Pixi.
@@ -223,6 +263,30 @@ fn git_updates_current_branch_from_default_and_explicit_remote_then_builds() {
             .all(|stage| stage.status == StageStatus::NotRun)
     );
 
+    // A configured remote's failed prune fetch must also stop the pipeline.
+    let unavailable = temp.0.join("unavailable");
+    git(
+        &checkout,
+        &["remote", "set-url", "github", unavailable.to_str().unwrap()],
+    );
+    let output = wrapper(&checkout, &["--update", "github", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let failed = report(&output);
+    assert_eq!(failed.stages[0].status, StageStatus::Failed);
+    assert_eq!(
+        failed.stages[0].command.as_ref().unwrap().args,
+        ["fetch", "--prune", "github"]
+    );
+    assert!(
+        failed.stages[1..]
+            .iter()
+            .all(|stage| stage.status == StageStatus::NotRun)
+    );
+    git(
+        &checkout,
+        &["remote", "set-url", "github", source.to_str().unwrap()],
+    );
+
     git(&checkout, &["switch", "--detach"]);
     let output = wrapper(&checkout, &["--update=github", "--json"]);
     assert_eq!(output.status.code(), Some(1));
@@ -238,6 +302,18 @@ fn git_updates_current_branch_from_default_and_explicit_remote_then_builds() {
         failed.stages[1..]
             .iter()
             .all(|stage| stage.status == StageStatus::NotRun)
+    );
+
+    assert!(
+        failed.stages[0]
+            .stderr
+            .contains("## [BLT] Branch: (detached HEAD)")
+    );
+    let head = git(&checkout, &["rev-parse", "HEAD"]);
+    assert!(
+        failed.stages[0]
+            .stderr
+            .contains(&format!("## [BLT] Commit: {head}"))
     );
 
     // No update stage in ordinary runs, keeping existing JSON positions.

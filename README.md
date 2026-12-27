@@ -8,7 +8,7 @@ A deterministic **configure → build → lint → test** framework for Rust pro
 
 - Detects **BitBake, Cargo, Conan 2, CMake, Meson, Maven, Just, Make and Lean 4 (Lake)** projects.
 - Runs optional setup/configuration, required build, optional lint and optional tests.
-- Supports release validation followed by installation for Cargo, CMake and Meson.
+- Supports release validation followed by installation for Cargo, CMake, Meson and Conan.
 - Automatically runs commands inside a Pixi workspace when detected, independently of the build system.
 - Stops at the first failed stage; records skipped and unexecuted stages.
 - Optionally updates Git, Subversion, Mercurial, Bazaar or Pijul working copies before building.
@@ -84,10 +84,19 @@ uses `cmake --install`; Meson configures `--buildtype=release` and uses
 directory in release mode, including existing configurations. Use a separate
 `--target` if you want to keep an existing debug configuration.
 
+Conan forces the host setting `build_type=Release` for dependency resolution,
+build and `conan export-pkg`. It publishes the validated package to the local
+Conan cache (not a remote), using the same output folder and recipe options.
+By default it uses `build/install-release` to avoid reusing a debug build.
+An explicit `--target` must point to a release-compatible build directory.
+Pass only configure arguments supported by all three Conan commands.
+For example, run `anyb --install` in a library project before building
+another project that requires that library.
+
 Install commands use the same execution environment as the validation stages
-and the native installation destination. Installation is not attempted after
+and the native installation destination (or local Conan cache). Installation is not attempted after
 a failure, and an installation failure is reported as a failed stage.
-`--install` is supported for Cargo, CMake and Meson only; it cannot be
+`--install` is supported for Cargo, CMake, Meson and Conan Python recipes; it cannot be
 combined with `--configure`, `--recursive`, `--commands` or `--no-setup`.
 It can be combined with `--update` and `--cb`.
 
@@ -146,7 +155,7 @@ build-wrapper --update --vc-system git
 
 | VC system | Marker | Default update | With explicit remote/location |
 | --- | --- | --- | --- |
-| Git | `.git` | `git pull` | `git pull REMOTE refs/heads/CURRENT_BRANCH` |
+| Git | `.git` | `git pull --prune` | `git pull --prune REMOTE refs/heads/CURRENT_BRANCH` |
 | Subversion | `.svn` | `svn update` | Not supported |
 | Mercurial | `.hg` | `hg pull --update` | `hg pull --update REMOTE` |
 | Bazaar | `.bzr` | `bzr pull` | `bzr pull LOCATION` |
@@ -154,8 +163,11 @@ build-wrapper --update --vc-system git
 
 Git without an override uses the configured upstream. With an explicit
 remote it requests the currently checked-out local branch by its full ref,
-not the remote's default branch. Detached HEAD is rejected when a remote is
-given. Git's normal merge/rebase configuration and each VC tool's normal
+not the remote's default branch. Git updates prune stale remote-tracking refs.
+When an explicit remote has configured fetch refspecs, the wrapper first
+runs `git fetch --prune REMOTE` so stale refs outside the pulled branch
+are also removed. Local branches are not deleted. Detached HEAD is rejected
+when a remote is given. Git's normal merge/rebase configuration and each VC tool's normal
 update behavior apply: the wrapper does not switch branches, force updates,
 reset working copies or resolve conflicts on its own. SVN updates its
 existing working-copy URL, so an explicit remote is rejected instead of
@@ -167,6 +179,11 @@ updated files may change either configuration. The optional update stage
 appears before setup in JSON results; without `--update` existing stage
 positions are unchanged. If update fails, setup/build/lint/test are not run.
 Normal CLI output remains live and the update is captured only in JSON mode.
+For Git, the wrapper reports the checked-out branch and full HEAD commit after
+the update attempt, including up-to-date checkouts and failed pulls when the
+revision can be determined. These lines appear on stderr in live mode and in
+the update stage's `stderr` field in JSON mode. Detached HEAD is identified
+explicitly.
 
 `--vc-system` is an optional detection override (`hg` and `bzr` are aliases
 for `mercurial` and `bazaar`). At the same directory depth, detection prefers
