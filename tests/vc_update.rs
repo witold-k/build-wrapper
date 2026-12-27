@@ -198,11 +198,7 @@ fn git_updates_current_branch_from_default_and_explicit_remote_then_builds() {
     let head = git(&source, &["rev-parse", "HEAD"]);
     assert!(has_progress(
         &result.stages[0].stderr,
-        "Branch: feature/update"
-    ));
-    assert!(has_progress(
-        &result.stages[0].stderr,
-        &format!("Commit: {head}")
+        &format!("Branch: feature/update, Commit: {head}")
     ));
     assert_eq!(result.stages[2].stage, Stage::Build);
     assert_eq!(result.stages[2].stdout, "default-updated");
@@ -256,8 +252,10 @@ fn git_updates_current_branch_from_default_and_explicit_remote_then_builds() {
     assert!(output.status.success(), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     let head = git(&checkout, &["rev-parse", "HEAD"]);
-    assert!(has_progress(&stderr, "Branch: feature/update"));
-    assert!(has_progress(&stderr, &format!("Commit: {head}")));
+    assert!(has_progress(
+        &stderr,
+        &format!("Branch: feature/update, Commit: {head}")
+    ));
 
     // Pull in a Pixi manifest, then resolve the newly introduced environment.
     // The host Git command itself must not be wrapped in Pixi.
@@ -337,14 +335,10 @@ fn git_updates_current_branch_from_default_and_explicit_remote_then_builds() {
             .all(|stage| stage.status == StageStatus::NotRun)
     );
 
-    assert!(has_progress(
-        &failed.stages[0].stderr,
-        "Branch: (detached HEAD)"
-    ));
     let head = git(&checkout, &["rev-parse", "HEAD"]);
     assert!(has_progress(
         &failed.stages[0].stderr,
-        &format!("Commit: {head}")
+        &format!("Branch: (detached HEAD), Commit: {head}")
     ));
 
     // No update stage in ordinary runs, keeping existing JSON positions.

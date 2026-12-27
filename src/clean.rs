@@ -194,6 +194,8 @@ pub fn clean_with_output(
     } else {
         Some(validate_target(project, target)?)
     };
+    crate::cache::invalidate_target(project, system, target.as_deref().unwrap_or(project))
+        .map_err(|err| format!("cannot invalidate selected validation cache: {err}"))?;
     let command = if let Some(target) = &target {
         let t = target.to_str().ok_or("clean target is not UTF-8")?;
         match system {

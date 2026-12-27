@@ -343,11 +343,9 @@ pub fn latest_with_output(project: &Path, mode: OutputMode) -> StageResult {
         latest.result.error = Some(err);
     }
     let revision = match git_revision(latest.project) {
-        Ok((branch, commit)) => format!(
-            "{}{}",
-            crate::progress::line(format_args!("Branch: {branch}")),
-            crate::progress::line(format_args!("Commit: {commit}"))
-        ),
+        Ok((branch, commit)) => {
+            crate::progress::line(format_args!("Branch: {branch}, Commit: {commit}"))
+        }
         Err(err) => crate::progress::line(format_args!("Git revision unavailable: {err}")),
     };
     latest.note(&revision);

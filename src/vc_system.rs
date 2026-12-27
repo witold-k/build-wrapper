@@ -168,11 +168,7 @@ impl VcSystem {
         if self == Self::Git {
             let revision = match git_revision(project) {
                 Ok((branch, commit)) => {
-                    format!(
-                        "{}{}",
-                        crate::progress::line(format_args!("Branch: {branch}")),
-                        crate::progress::line(format_args!("Commit: {commit}"))
-                    )
+                    crate::progress::line(format_args!("Branch: {branch}, Commit: {commit}"))
                 }
                 Err(error) => {
                     crate::progress::line(format_args!("Git revision unavailable: {error}"))

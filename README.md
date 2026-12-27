@@ -56,8 +56,7 @@ so stdout contains only the tools' stdout. Every `## [BLT]` message carries
 a monotonic elapsed timestamp measured from invocation start, for example:
 
 ```text
-## [BLT] 000.0 Build system: Cargo
-## [BLT] 000.0 Environment: Native
+## [BLT] 000.0 Build system: Cargo, Environment: Native
 ## [BLT] 002.4 Build: Running
 ## [BLT] 002.6 Build: Succeeded
 ```
@@ -120,10 +119,12 @@ forced setup (`--setup always`) always execute.
 
 ### What the receipt verifies
 
-Each source project stores one last-successful receipt in
-`.build-wrapper-cache/state.json`. Add `.build-wrapper-cache/` to the project's
-ignore list; the wrapper does not edit the project's Git configuration or
-ignore rules. The receipt contains SHA-256 digests and stage statuses, not
+Each source project stores its last-successful receipt under the selected
+build output directory, in `<output>/.build-wrapper-cache/<project-id>/state.json`.
+The project-specific directory keeps receipts distinct when multiple projects
+share a target. The cache no longer adds files to the source root, and old
+source-root receipts are discarded on upgrade. The wrapper does not edit Git
+configuration or ignore rules. The receipt contains SHA-256 digests and stage statuses, not
 source content, raw environment variables or captured command output.
 
 Content fingerprints use a bounded sampled SHA-256 hash (`hash.rs`): the file
@@ -135,7 +136,7 @@ not a full-file integrity hash. The running wrapper executable retains a full
 content digest once per invocation for reliable self-install identity. Output
 and dependency inventories that previously used metadata-only checks still
 do so. On Unix, a per-project sample memo in
-`.build-wrapper-cache/samples-v1.json` reuses sampled content digests when
+`<output>/.build-wrapper-cache/<project-id>/samples-v1.json` reuses sampled content digests when
 current file identity, permissions, size, modification and change timestamps
 match. Very recent files are always reread; other platforms read samples as
 before. A missing or corrupt memo is ignored. This optimization applies to
@@ -165,19 +166,21 @@ Receipts are written atomically after successful execution, only when source
 and configuration fingerprints remain stable before and after the pipeline.
 A forced or stale run removes the old receipt before execution. Failure,
 missing output/installation evidence, changed inputs, a corrupt receipt or
-an unreadable fingerprint is a cache miss. Normal CLI output reports cache
-misses, unavailable input probes and receipt-save failures. Each cache scan
-reports separate timings for environment, wrapper identity, toolchain,
+an unreadable fingerprint is a cache miss. Normal CLI output reports unavailable input probes and receipt-save failures.
+With `--debug`, each cache scan reports separate timings for environment, wrapper identity, toolchain,
 Git state, Cargo metadata and dependency discovery (Cargo only), configuration,
 source files (including sampled/reused counts), build outputs, backend
-dependency stores and installation evidence. Conan's package store is
-scanned only once per snapshot, even with installation enabled.
+dependency stores and installation evidence. Conan's cache index, exported recipes and published package inventories are
+scanned only once per snapshot, even with installation enabled. Transient
+Conan download, source, build and temporary trees are not traversed. A
+dangling symlink in a published Conan inventory is recorded as such; an
+unreadable inventory fails conservatively with the affected path.
 Output inventories remain conservative: unrelated artifacts in a shared
 target directory can trigger a cache miss. Prefer a per-project output
 directory (for example `-i` for Cargo, CMake or Meson) to avoid this cost.
-Set
-`BUILD_WRAPPER_CACHE_DEBUG=1` to also see these diagnostics in JSON mode
-(on stderr, leaving JSON stdout unchanged). Initial configuration or dependency
+Use `--debug` to display cache diagnostics (including hit/miss and phase timings).
+Without it, only normal stage statuses and live cache failures are shown.
+Debug diagnostics go to stderr, leaving JSON stdout unchanged. Initial configuration or dependency
 lockfile creation can require one additional validation before a receipt is
 reusable. `--clean`, `--mrproper`, custom commands and configure-only runs
 invalidate the affected project's receipt. `--force` executes the pipeline and
@@ -784,6 +787,7 @@ build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
 | `--configure-arg ARG` | Append one setup argument; repeat as needed |
 | `--configure` | Run setup only; use `-- ARGS...` for passthrough |
 | `--commands FILE.json` | Replace the detected command profile with JSON |
+| `--debug` | Show detailed validation-cache diagnostics on stderr |
 | `--erroronly` | Suppress subprocess stdout; retain stderr and stage status (also with `--json`) |
 | `--json` | Emit machine-readable results |
 | `--help`, `-h` | Display usage |
@@ -1071,7 +1075,7 @@ build-wrapper --recursive /path/to/projects
 build-wrapper -r . --json
 ```
 
-Recursive mode discovers buildable directories (including the root) before execution, using the normal detection precedence. Projects run sequentially in sorted path order with their own resolved default target directories. Directory symlinks and subdirectories named `.git`, `.lake`, `.pixi`, `target`, `build`, `node_modules`, and `.build-wrapper-cache` are skipped. Failed projects do not prevent subsequent builds. Exit codes: 0 all successful, 1 any failed, 2 discovery/configuration error (including no projects). JSON mode emits a single aggregate object. Recursive mode supports setup and environment options, `--force`, `--erroronly` and JSON, but not single-project overrides or configure-only mode.
+Recursive mode discovers buildable directories (including the root) before execution, using the normal detection precedence. Projects run sequentially in sorted path order with their own resolved default target directories. Directory symlinks and subdirectories named `.git`, `.lake`, `.pixi`, `target`, `build`, `node_modules`, and `.build-wrapper-cache` are skipped. Failed projects do not prevent subsequent builds. Exit codes: 0 all successful, 1 any failed, 2 discovery/configuration error (including no projects). JSON mode emits a single aggregate object. Recursive mode supports setup and environment options, `--force`, `--erroronly`, `--debug` and JSON, but not single-project overrides or configure-only mode.
 
 ## Isolated build directories
 

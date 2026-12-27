@@ -19,13 +19,13 @@ use std::time::Instant;
 
 const CACHE_DIR: &str = ".build-wrapper-cache";
 const STATE: &str = "state.json";
-const SCHEMA: u32 = 4;
+const SCHEMA: u32 = 5;
 const SAMPLES: &str = "samples-v1.json";
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 
 // Keep JSON stdout untouched; only emit phases when the CLI requested
-// diagnostics (or the explicit debug environment variable is present).
+// diagnostics explicitly.
 fn timing(enabled: bool, start: Instant, message: std::fmt::Arguments<'_>) {
     if enabled {
         crate::progress::emit(format_args!(
@@ -38,6 +38,19 @@ fn timing(enabled: bool, start: Instant, message: std::fmt::Arguments<'_>) {
 /// Deterministic sorted traversal. Directory times are not useful for
 /// freshness; file identity, permissions, size and timestamps are.
 fn tree(hash: &mut Hash, root: &Path, excluded: &[PathBuf], content: bool) -> Fallible<usize> {
+    inventory_tree(hash, root, excluded, content, false)
+}
+
+// Conan stores symlinks in exported recipes and packages. A dangling link is
+// an observable inventory state, not a reason to reject the whole cache.
+// For source and build output trees retain the existing strict behavior.
+fn inventory_tree(
+    hash: &mut Hash,
+    root: &Path,
+    excluded: &[PathBuf],
+    content: bool,
+    allow_dangling_links: bool,
+) -> Fallible<usize> {
     let mut pending = vec![root.to_path_buf()];
     let mut count = 0;
     while let Some(path) = pending.pop() {
@@ -54,28 +67,54 @@ fn tree(hash: &mut Hash, root: &Path, excluded: &[PathBuf], content: bool) -> Fa
         {
             continue;
         }
-        let metadata = fs::symlink_metadata(&path)?;
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|err| format!("cannot inspect {}: {err}", path.display()))?;
         if metadata.is_dir() {
             if !content {
                 hash.path(&path);
                 hash.bytes(b"directory");
             }
-            let mut entries = fs::read_dir(&path)?
-                .map(|e| e.map(|e| e.path()))
-                .collect::<io::Result<Vec<_>>>()?;
+            let mut entries = fs::read_dir(&path)
+                .and_then(|entries| {
+                    entries
+                        .map(|e| e.map(|e| e.path()))
+                        .collect::<io::Result<Vec<_>>>()
+                })
+                .map_err(|err| format!("cannot enumerate {}: {err}", path.display()))?;
             entries.sort_unstable_by(|a, b| b.cmp(a));
             pending.extend(entries);
         } else {
-            if metadata.is_symlink() && path.canonicalize()?.is_dir() {
-                let resolved = path.canonicalize()?;
+            let resolved = if metadata.is_symlink() {
+                match path.canonicalize() {
+                    Ok(target) => Some(target),
+                    Err(err) if allow_dangling_links && err.kind() == io::ErrorKind::NotFound => {
+                        hash.path(&path);
+                        hash.bytes(b"dangling symlink");
+                        hash.path(&fs::read_link(&path).map_err(|err| {
+                            format!("cannot read link {}: {err}", path.display())
+                        })?);
+                        count += 1;
+                        continue;
+                    }
+                    Err(err) => {
+                        return Err(
+                            format!("cannot resolve symlink {}: {err}", path.display()).into()
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(resolved) = resolved.filter(|target| target.is_dir()) {
                 if !resolved.starts_with(root) || excluded.iter().any(|e| resolved.starts_with(e)) {
-                    return Err("untracked directory symlink".into());
+                    return Err(format!("untracked directory symlink {}", path.display()).into());
                 }
                 hash.path(&path);
                 hash.path(&fs::read_link(&path)?);
                 hash.path(&resolved);
             } else {
-                hash.file_with_metadata(&path, &metadata, content)?;
+                hash.file_with_metadata(&path, &metadata, content)
+                    .map_err(|err| format!("cannot fingerprint {}: {err}", path.display()))?;
             }
             count += 1;
         }
@@ -532,6 +571,97 @@ fn conan_storage(values: &Env) -> Fallible<PathBuf> {
     Ok(home.join("p"))
 }
 
+// Conan 2 stores recipes as <storage>/<recipe>/e and es, downloaded packages
+// as <storage>/<package>/p, and locally built packages as
+// <storage>/b/<package>/p. Its index records the selected revisions.
+// Never recurse into scratch trees (s, b, d, t): a successful build depends
+// on published recipes and packages, not on unrelated unpacked sources,
+// compiler intermediates, download caches or temporary symlinks.
+fn conan_inventory(hash: &mut Hash, root: &Path) -> Fallible<(usize, usize)> {
+    hash.path(root);
+    match fs::symlink_metadata(root) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(
+                format!("Conan storage is not a real directory: {}", root.display()).into(),
+            );
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            hash.bytes(b"absent");
+            return Ok((0, 0));
+        }
+        Err(err) => {
+            return Err(format!("cannot inspect Conan storage {}: {err}", root.display()).into());
+        }
+    }
+    for name in ["cache.sqlite3", "cache.sqlite3-wal"] {
+        let path = root.join(name);
+        hash.optional(&path, false)
+            .map_err(|err| format!("Conan index {}: {err}", path.display()))?;
+    }
+    fn entries(dir: &Path) -> Fallible<Vec<PathBuf>> {
+        match fs::read_dir(dir) {
+            Ok(entries) => {
+                let mut paths = entries
+                    .map(|e| e.map(|e| e.path()))
+                    .collect::<io::Result<Vec<_>>>()?;
+                paths.sort_unstable();
+                Ok(paths)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(err) => {
+                Err(format!("cannot enumerate Conan storage {}: {err}", dir.display()).into())
+            }
+        }
+    }
+    let mut files = 0;
+    let mut package_files = 0;
+    let mut records = entries(root)?;
+    let builds = root.join("b");
+    match fs::symlink_metadata(&builds) {
+        Ok(meta) if meta.is_dir() => records.extend(entries(&builds)?),
+        Ok(_) => return Err(format!("invalid Conan build storage {}", builds.display()).into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    for record in records {
+        if record == builds || record == root.join("t") {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&record)
+            .map_err(|err| format!("cannot inspect Conan record {}: {err}", record.display()))?;
+        if !metadata.is_dir() {
+            continue;
+        }
+        for kind in ["e", "es", "p"] {
+            let path = record.join(kind);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => {
+                    let count = inventory_tree(hash, &path, &[], false, true)?;
+                    files += count;
+                    if kind == "p" {
+                        package_files += count;
+                    }
+                }
+                Ok(_) => {
+                    return Err(
+                        format!("invalid Conan inventory directory {}", path.display()).into(),
+                    );
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "cannot inspect Conan inventory {}: {err}",
+                        path.display()
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    Ok((files, package_files))
+}
+
 fn percent_decode(text: &str) -> Option<String> {
     let mut bytes = Vec::new();
     let mut input = text.as_bytes().iter().copied();
@@ -675,21 +805,38 @@ pub struct ValidationCache<'a> {
     _lock: File,
 }
 
-fn open_cache(project: &Path) -> Fallible<(PathBuf, File)> {
-    let dir = project.join(CACHE_DIR);
-    match fs::symlink_metadata(&dir) {
-        Ok(meta) if !meta.is_dir() => return Err("cache directory is not a real directory".into()),
+// A shared Cargo target may serve several source projects. Keep their locks
+// and receipts distinct, while retaining the selected output directory as
+// the only place where validation state is written.
+fn cache_dir(project: &Path, target: &Path) -> PathBuf {
+    let mut hash = Hash::default();
+    hash.path(project);
+    target.join(CACHE_DIR).join(hash.finish())
+}
+
+fn ensure_real_dir(dir: &Path) -> Fallible<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if !meta.is_dir() => {
+            return Err(
+                format!("cache directory is not a real directory: {}", dir.display()).into(),
+            );
+        }
         Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if let Err(err) = fs::create_dir(&dir)
+            if let Err(err) = fs::create_dir(dir)
                 && (err.kind() != io::ErrorKind::AlreadyExists
-                    || !fs::symlink_metadata(&dir)?.is_dir())
+                    || !fs::symlink_metadata(dir)?.is_dir())
             {
                 return Err(err.into());
             }
         }
         Err(err) => return Err(err.into()),
     }
+    Ok(())
+}
+
+fn open_cache_dir(dir: &Path) -> Fallible<(PathBuf, File)> {
+    ensure_real_dir(dir)?;
     let lock_path = dir.join("lock");
     if fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.is_file()) {
         return Err("invalid cache lock".into());
@@ -702,6 +849,15 @@ fn open_cache(project: &Path) -> Fallible<(PathBuf, File)> {
         .open(lock_path)?;
     lock.lock()?;
     Ok((dir.join(STATE), lock))
+}
+
+fn open_cache(project: &Path, target: &Path) -> Fallible<(PathBuf, File)> {
+    if project.starts_with(target) {
+        return Err("cache output overlaps project sources".into());
+    }
+    fs::create_dir_all(target)?;
+    ensure_real_dir(&target.join(CACHE_DIR))?;
+    open_cache_dir(&cache_dir(project, target))
 }
 
 fn load_samples(state: &Path) -> SampleCache {
@@ -734,18 +890,95 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Fallible<()> {
     result
 }
 
-/// Invalidate on explicit cleaning, configuration or uncached custom runs.
-pub fn invalidate(project: &Path) -> Fallible<()> {
-    if !project.join(CACHE_DIR).exists() {
-        return Ok(());
-    }
-    let (state, _lock) = open_cache(project)?;
-    for path in [&state, &state.with_file_name(SAMPLES)] {
+fn remove_state(state: &Path) -> Fallible<()> {
+    for path in [state, &state.with_file_name(SAMPLES)] {
         match fs::remove_file(path) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
+    }
+    Ok(())
+}
+
+// Remove the previous source-root cache format on upgrade, not arbitrary
+// untracked source files. Never follow a symlink or recursively remove this
+// directory: unknown entries belong to the user.
+fn remove_legacy_cache(project: &Path) -> Fallible<()> {
+    let dir = project.join(CACHE_DIR);
+    match fs::symlink_metadata(&dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(format!("invalid legacy cache directory {}", dir.display()).into()),
+        Err(err) => return Err(err.into()),
+    }
+    let (state, lock) = open_cache_dir(&dir)?;
+    remove_state(&state)?;
+    // Remove only recognizable temporary files left by interrupted writes.
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let generated = name.to_str().is_some_and(|name| {
+            ["state.", "samples-v1."].iter().any(|prefix| {
+                name.strip_prefix(prefix)
+                    .and_then(|s| s.strip_suffix(".tmp"))
+                    .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+            })
+        });
+        if generated && entry.file_type()?.is_file() {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    drop(lock);
+    match fs::remove_file(dir.join("lock")) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    match fs::remove_dir(&dir) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn invalidate_dir(project: &Path, target: &Path) -> Fallible<()> {
+    let parent = target.join(CACHE_DIR);
+    let dir = cache_dir(project, target);
+    for path in [&parent, &dir] {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(format!("invalid cache directory {}", path.display()).into()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let (state, _lock) = open_cache_dir(&dir)?;
+    remove_state(&state)
+}
+
+/// Invalidate the selected output, including external or isolated targets.
+pub fn invalidate_target(project: &Path, system: BuildSystem, target: &Path) -> Fallible<()> {
+    let target = if system == BuildSystem::Bitbake {
+        bitbake_output(project)?
+    } else {
+        project.join(target)
+    };
+    invalidate_dir(project, &normalize_output(&target)?)
+}
+
+/// Invalidate conventional output locations and remove obsolete source-root state.
+pub fn invalidate(project: &Path) -> Fallible<()> {
+    remove_legacy_cache(project)?;
+    for target in ["build", "build/install-release", "target", ".lake/build"] {
+        invalidate_dir(project, &project.join(target))?;
     }
     Ok(())
 }
@@ -817,14 +1050,15 @@ impl<'a> ValidationCache<'a> {
             runner.project_dir.join(target)
         };
         let target = normalize_output(&target)?;
-        let (state, lock) = open_cache(&runner.project_dir)?;
+        remove_legacy_cache(&runner.project_dir)?;
+        let (state, lock) = open_cache(&runner.project_dir, &target)?;
         Ok(Self {
             runner,
             system,
             target,
             environment,
             samples: RefCell::new(load_samples(&state)),
-            diagnostics: env::var_os("BUILD_WRAPPER_CACHE_DEBUG").is_some(),
+            diagnostics: false,
             state,
             _lock: lock,
         })
@@ -1040,6 +1274,19 @@ impl<'a> ValidationCache<'a> {
             hash.optional(&home.join("toolchains.xml"), true)?;
         }
         let mut excluded = self.outputs();
+        if self.system == BuildSystem::Conan {
+            // The default release build is nested inside the normal build
+            // directory. Neither that sibling build nor Conan's standard
+            // test_package output folders are source inputs.
+            let build = project.join("build");
+            if self.target.starts_with(&build) {
+                excluded.push(build);
+            }
+            if project.join("test_package/conanfile.py").is_file() {
+                excluded.push(project.join("test_package/build"));
+                excluded.push(project.join("test_package/generators"));
+            }
+        }
         if self.system == BuildSystem::Bitbake {
             // Layer paths are provided by the initialized configuration. The
             // usual build caches are output, not source.
@@ -1123,10 +1370,6 @@ impl<'a> ValidationCache<'a> {
         );
         Ok((hash.finish(), values))
     }
-    fn snapshot(&self) -> Fallible<Snapshot> {
-        let (input, values) = self.inputs()?;
-        self.snapshot_with_inputs(input, &values)
-    }
     fn snapshot_with_inputs(&self, input: String, values: &Env) -> Fallible<Snapshot> {
         let started = Instant::now();
         let mut output = Hash::default();
@@ -1145,18 +1388,27 @@ impl<'a> ValidationCache<'a> {
         let started = Instant::now();
         // Verify local dependency cache inventory where the backend uses it.
         let mut dependency_files = 0;
-        let mut conan_inventory = None;
+        let mut conan_evidence = None;
         if self.system == BuildSystem::Conan
             || (self.system == BuildSystem::Meson && self.runner.prepare.is_some())
         {
             // Conan's output and installation evidence refer to the same
             // package store. Scan it once and use that digest in both places.
             let mut dependency_hash = Hash::default();
-            let files = optional_tree(&mut dependency_hash, &conan_storage(values)?, false)?;
+            let storage = conan_storage(values)?;
+            let inventory = conan_inventory(&mut dependency_hash, &storage);
+            if let Err(err) = &inventory {
+                timing(
+                    self.diagnostics,
+                    started,
+                    format_args!("Conan inventory failed at {}: {err}", storage.display()),
+                );
+            }
+            let (files, package_files) = inventory?;
             dependency_files += files;
             let digest = dependency_hash.finish();
             output.bytes(digest.as_bytes());
-            conan_inventory = Some((files, digest));
+            conan_evidence = Some((package_files, digest));
         }
         if self.system == BuildSystem::Maven {
             dependency_files +=
@@ -1174,7 +1426,7 @@ impl<'a> ValidationCache<'a> {
             .as_ref()
             .map(|_| {
                 if self.system == BuildSystem::Conan {
-                    return match conan_inventory {
+                    return match conan_evidence {
                         Some((files, digest)) if files > 0 => Ok(digest),
                         _ => Err("no Conan cache packages".into()),
                     };
@@ -1310,13 +1562,14 @@ impl<'a> ValidationCache<'a> {
         if !report.succeeded() {
             return Ok(());
         }
-        let snapshot = self.snapshot()?;
+        let (input, values) = self.inputs()?;
         // Never record a result for a different set of source/config inputs
-        // than those observed before the build. A generated lockfile can cause
-        // one extra validation, rather than a false cache hit.
-        if before != Some(snapshot.input.as_str()) {
+        // than those observed before the build. Reject changed inputs before
+        // scanning any output inventories, which cannot make this run cacheable.
+        if before != Some(input.as_str()) {
             return Err("inputs changed during execution".into());
         }
+        let snapshot = self.snapshot_with_inputs(input, &values)?;
         let receipt = Receipt {
             schema: SCHEMA,
             snapshot,
@@ -1341,5 +1594,6 @@ impl<'a> ValidationCache<'a> {
         }
         timing(self.diagnostics, started, format_args!("Sample memo saved"));
         atomic_write(&self.state, &serde_json::to_vec(&receipt)?)
+            .map_err(|err| format!("cannot write receipt {}: {err}", self.state.display()).into())
     }
 }

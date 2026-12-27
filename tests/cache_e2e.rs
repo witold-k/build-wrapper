@@ -50,6 +50,12 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
+        let mut cmd = self.live_command();
+        cmd.arg("--json");
+        cmd
+    }
+
+    fn live_command(&self) -> Command {
         let mut path = vec![self.root.join("bin")];
         path.extend(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_default(),
@@ -67,7 +73,7 @@ impl Fixture {
             .env("CARGO_NET_OFFLINE", "true")
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("CARGO_BUILD_TARGET_DIR")
-            .args(["--environment", "native", "--json"]);
+            .args(["--environment", "native"]);
         // rustup's default home follows HOME, keep the actual toolchain.
         if std::env::var_os("RUSTUP_HOME").is_none()
             && let Some(home) = std::env::var_os("HOME")
@@ -87,7 +93,27 @@ impl Fixture {
     }
 
     fn receipt(&self) -> PathBuf {
-        self.project.join(".build-wrapper-cache/state.json")
+        // The fixture uses one source project per target. Include the
+        // actual external/workspace and BitBake output locations.
+        for target in [
+            self.project.join("build/install-release"),
+            self.project.join("build"),
+            self.project.join("target"),
+            self.project.join(".lake/build"),
+            self.project.join("tmp"),
+            self.root.join("shared-target"),
+            self.root.join("target"),
+        ] {
+            if let Ok(entries) = fs::read_dir(target.join(".build-wrapper-cache")) {
+                for entry in entries.flatten() {
+                    let state = entry.path().join("state.json");
+                    if state.is_file() {
+                        return state;
+                    }
+                }
+            }
+        }
+        self.project.join("build/.build-wrapper-cache/state.json")
     }
 }
 
@@ -116,6 +142,7 @@ fn assert_hit(f: &Fixture, args: &[&str], install: bool) {
         f.receipt().is_file(),
         "missing validation receipt for {args:?}"
     );
+    assert!(!f.project.join(".build-wrapper-cache").exists());
     let calls = f.calls();
     let result = f.run(args);
     assert_eq!(
@@ -202,7 +229,7 @@ case "$1" in
 profile) echo '["default"]';;
 install) mkdir -p build/install-release; echo configured > build/install-release/config;;
 build) echo artifact > build/install-release/artifact;;
-export-pkg) mkdir -p "$CONAN_HOME/p/pkg"; echo installed > "$CONAN_HOME/p/pkg/binary";;
+export-pkg) mkdir -p "$CONAN_HOME/p/b/pkg/p"; echo installed > "$CONAN_HOME/p/b/pkg/p/binary";;
 esac"#,
                 );
                 ("build/install-release", vec!["--install"], true)
@@ -594,7 +621,7 @@ exec "$REAL_CARGO" "$@"
             .command()
             .env("REAL_CARGO", env!("CARGO"))
             .env("NATIVE_CALLS", &native_calls)
-            .env("BUILD_WRAPPER_CACHE_DEBUG", "1")
+            .arg("--debug")
             .env("WAYLAND_DISPLAY", "test-wayland")
             .env("TMUX", "test-socket,1,1")
             .env("CLIP_FILE", f.root.join("clipboard"))
@@ -607,6 +634,11 @@ exec "$REAL_CARGO" "$@"
     let (first, diagnostics) = run();
     assert_executed(first);
     assert!(f.receipt().is_file(), "{diagnostics}");
+    assert!(
+        f.receipt()
+            .starts_with(f.root.join("shared-target/.build-wrapper-cache"))
+    );
+    assert!(!f.project.join(".build-wrapper-cache").exists());
     assert!(
         f.root
             .join("shared-target/release/cache-native-only")
@@ -691,11 +723,7 @@ fn cargo_workspace_only_scans_selected_dependency_graph() {
         "pub fn value() -> u32 { 2 }\n",
     )
     .unwrap();
-    let output = f
-        .command()
-        .env("BUILD_WRAPPER_CACHE_DEBUG", "1")
-        .output()
-        .unwrap();
+    let output = f.command().arg("--debug").output().unwrap();
     let diagnostics = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
         diagnostics.contains("Cargo dependencies: 2/3 packages"),
@@ -715,6 +743,71 @@ fn cargo_workspace_only_scans_selected_dependency_graph() {
 }
 
 #[test]
+fn cache_diagnostics_are_opt_in_without_invalidating_receipts() {
+    let f = Fixture::new();
+    f.file("Makefile", "all:\n");
+    f.tool(
+        "make",
+        "echo make >> \"$CALLS\"; mkdir -p build; echo artifact > build/artifact",
+    );
+
+    let first = f.live_command().output().unwrap();
+    assert!(first.status.success(), "{first:?}");
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        stderr.contains("Build system: Make, Environment: Native"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Cache:"), "{stderr}");
+    assert!(!stderr.contains("Cache miss"), "{stderr}");
+    assert!(!stderr.contains("Validation receipt saved"), "{stderr}");
+    assert!(f.receipt().is_file());
+    let calls = f.calls();
+
+    for (json, recursive) in [(false, false), (true, false), (false, true), (true, true)] {
+        for debug in [false, true, false] {
+            let mut cmd = f.live_command();
+            if json {
+                cmd.arg("--json");
+            }
+            if recursive {
+                cmd.arg("--recursive");
+            }
+            if debug {
+                cmd.arg("--debug");
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.contains("Cache: Opening validation state"),
+                debug,
+                "{stderr}"
+            );
+            assert_eq!(stderr.contains("Cache: Build outputs:"), debug, "{stderr}");
+            assert_eq!(stderr.contains("Cache hit"), debug, "{stderr}");
+            if json {
+                let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                let report: RunReport = serde_json::from_value(if recursive {
+                    value["projects"][0]["report"].clone()
+                } else {
+                    value
+                })
+                .unwrap();
+                assert_eq!(status(&report, Stage::Build), StageStatus::UpToDate);
+            } else {
+                assert!(stderr.contains("Build: Up to date"), "{stderr}");
+                assert!(
+                    stderr.contains("Build system: Make, Environment: Native"),
+                    "{stderr}"
+                );
+            }
+            assert_eq!(f.calls(), calls);
+        }
+    }
+}
+
+#[test]
 fn persists_sample_memo_and_displays_backend_phase_timings() {
     let f = Fixture::new();
     f.file("Makefile", "all:\n");
@@ -727,13 +820,9 @@ fn persists_sample_memo_and_displays_backend_phase_timings() {
     // reuse guard. Its exact nanosecond boundary is tested separately.
     std::thread::sleep(std::time::Duration::from_secs(3));
     assert_executed(f.run(&[]));
-    let memo = f.project.join(".build-wrapper-cache/samples-v1.json");
+    let memo = f.receipt().with_file_name("samples-v1.json");
     assert!(memo.is_file());
-    let o = f
-        .command()
-        .env("BUILD_WRAPPER_CACHE_DEBUG", "1")
-        .output()
-        .unwrap();
+    let o = f.command().arg("--debug").output().unwrap();
     let diagnostics = String::from_utf8_lossy(&o.stderr).into_owned();
     for label in [
         "Effective environment",
@@ -763,4 +852,99 @@ fn persists_sample_memo_and_displays_backend_phase_timings() {
     assert_hit(&f, &[], false);
     fs::write(&memo, "corrupt memo").unwrap();
     assert_hit(&f, &[], false);
+}
+
+#[test]
+fn conan_inventory_excludes_work_trees_and_tracks_published_packages() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    f.file("conanfile.py", "# stub recipe\n");
+    f.file("test_package/conanfile.py", "# stub package test\n");
+    f.file("build/meson/old-artifact", "old build");
+    // Simulate transient Conan work trees and an exported package with a
+    // legitimately dangling optional symlink.
+    let store = f.root.join("conan-home/p");
+    let recipe = store.join("dependency/e");
+    let binary = store.join("b/dependency/p");
+    let scratch = store.join("b/dependency/b");
+    let sources = store.join("dependency/s");
+    for dir in [&recipe, &binary, &scratch, &sources, &store.join("t")] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(recipe.join("conanfile.py"), "recipe").unwrap();
+    fs::write(binary.join("libdependency.a"), "binary").unwrap();
+    symlink("missing-file", scratch.join("broken-link")).unwrap();
+    symlink("missing-file", sources.join("broken-link")).unwrap();
+    symlink("missing-file", binary.join("optional-link")).unwrap();
+    for index in 0..500 {
+        fs::write(scratch.join(format!("object-{index}")), "scratch").unwrap();
+    }
+
+    f.tool(
+        "conan",
+        r#"
+echo "$1" >> "$CALLS"
+case "$1" in
+profile) echo '["default"]';;
+install) mkdir -p build/install-release; echo configured > build/install-release/config;;
+build) echo artifact > build/install-release/artifact;;
+export-pkg)
+    mkdir -p "$CONAN_HOME/p/b/pkg/p" test_package/build test_package/generators
+    echo installed > "$CONAN_HOME/p/b/pkg/p/binary"
+    echo generated > test_package/build/artifact
+    echo generated > test_package/generators/toolchain;;
+esac"#,
+    );
+    let args = ["--install"];
+    let result = f.command().arg("--debug").args(args).output().unwrap();
+    let diagnostics = String::from_utf8_lossy(&result.stderr).into_owned();
+    assert_executed(report(result, true));
+    assert!(f.receipt().is_file(), "{diagnostics}");
+    assert!(
+        diagnostics.contains("Backend dependency outputs: 4 files"),
+        "{diagnostics}"
+    );
+    assert!(
+        f.receipt()
+            .starts_with(f.project.join("build/install-release/.build-wrapper-cache"))
+    );
+    assert_hit(&f, &args, true);
+
+    // Updates in the work tree are irrelevant; actual installed artifact
+    // mutations, recipe changes and a dangling link becoming valid are not.
+    fs::write(scratch.join("object-0"), "new").unwrap();
+    fs::write(sources.join("more-source"), "new").unwrap();
+    f.file("test_package/build/artifact", "generated again");
+    assert_hit(&f, &args, true);
+    fs::write(binary.join("libdependency.a"), "updated binary").unwrap();
+    assert_executed(f.run(&args));
+    assert_hit(&f, &args, true);
+    fs::write(binary.join("missing-file"), "new link target").unwrap();
+    assert_executed(f.run(&args));
+    assert_hit(&f, &args, true);
+    fs::write(recipe.join("conanfile.py"), "updated recipe").unwrap();
+    assert_executed(f.run(&args));
+    assert_hit(&f, &args, true);
+    fs::remove_file(store.join("b/pkg/p/binary")).unwrap();
+    assert_executed(f.run(&args));
+    assert_hit(&f, &args, true);
+}
+
+#[test]
+fn upgrades_legacy_cache_into_build_directory_without_new_source_files() {
+    let f = Fixture::new();
+    f.file("Makefile", "all:\n");
+    f.file(".build-wrapper-cache/state.json", "old receipt");
+    f.file(".build-wrapper-cache/samples-v1.json", "old samples");
+    f.file(".build-wrapper-cache/state.123.tmp", "interrupted write");
+    f.tool("make", "mkdir -p build; echo artifact > build/artifact");
+    assert_executed(f.run(&[]));
+    assert!(!f.project.join(".build-wrapper-cache").exists());
+    assert!(
+        f.receipt()
+            .starts_with(f.project.join("build/.build-wrapper-cache"))
+    );
+    assert_hit(&f, &[], false);
+    f.run(&["--clean"]);
+    assert!(!f.project.join("build/.build-wrapper-cache").exists());
 }

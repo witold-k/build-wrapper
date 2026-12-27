@@ -163,7 +163,7 @@ fn latest_fetches_every_remote_and_branch_prunes_and_builds_selected_tip() {
     assert!(
         result.stages[0]
             .stderr
-            .contains(&format!("Commit: {expected}"))
+            .contains(&format!("Branch: feature/newest, Commit: {expected}"))
     );
     assert_eq!(
         git(&r.checkout, &["config", "branch.feature/newest.remote"]),

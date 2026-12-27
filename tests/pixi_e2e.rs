@@ -257,7 +257,7 @@ mod unix {
         )));
         assert!(stderr.contains(component.to_str().unwrap()));
         assert!(output.stdout.is_empty());
-        assert!(stderr.contains("Build system: Meson"));
+        assert!(stderr.contains("Build system: Meson, Environment: Pixi ("));
         assert!(stderr.contains("Setup: Failed"));
         assert!(stderr.contains("Build: NotRun"));
     }

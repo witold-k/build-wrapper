@@ -113,12 +113,15 @@ OPTIONS:
     --erroronly
         Discard child stdout; keep stderr and stage status. With --json, retain the report.
 
+    --debug
+        Show detailed validation-cache diagnostics on stderr.
+
     --json
         Emit a JSON report instead of human-readable output.
         Recursive mode emits one aggregate report.
 
 RECURSIVE MODE:
-    Supports --isolated, --force, --setup, --no-setup, --environment, --pixi-env and --json.
+    Supports --isolated, --force, --setup, --no-setup, --environment, --pixi-env, --debug and --json.
     Single-project overrides and --configure are not supported.
     Skips .products, .git, .lake, .pixi, target, build, node_modules,
     .build-wrapper-cache and directory symlinks.
@@ -172,6 +175,7 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
     let mut clean = false;
     let mut mrproper = false;
     let mut json = false;
+    let mut debug = false;
     let mut error_only = false;
     let mut recursive = None;
     let mut isolated = false;
@@ -257,6 +261,7 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
                 break;
             }
             "--json" => json = true,
+            "--debug" => debug = true,
             "--erroronly" => error_only = true,
             "--help" | "-h" => {
                 print!("{}", usage());
@@ -340,7 +345,7 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
         return run_recursive(
             &root,
             setup_mode,
-            (output_mode, force),
+            (output_mode, force, debug),
             isolated,
             environment_mode,
             pixi_env.as_deref(),
@@ -400,6 +405,24 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
         }
         if !result.succeeded() {
             invalidate_cache(&project);
+            if let Some(system) = system_name
+                .as_deref()
+                .and_then(BuildSystem::parse)
+                .or_else(|| BuildSystem::detect(&project))
+                && let Ok(environment) = resolve_environment(
+                    &project,
+                    environment_mode,
+                    pixi_env.as_deref(),
+                    pixi_manifest.as_deref(),
+                )
+                && let Ok(mut selected) =
+                    select_target(&project, system, target.clone(), isolated, &environment)
+            {
+                if install && system == BuildSystem::Conan && target.is_none() {
+                    selected = selected.join("install-release");
+                }
+                invalidate_selected_cache(&project, system, &selected);
+            }
             let mut report = RunReport {
                 stages: vec![result],
             };
@@ -501,8 +524,9 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
             )?;
             let target = select_target(&project, system, target, isolated, &environment)?;
             if !json {
-                progress::emit(format_args!("Build system: {system:?}"));
-                progress::emit(format_args!("Environment: {environment}"));
+                progress::emit(format_args!(
+                    "Build system: {system:?}, Environment: {environment}"
+                ));
             }
             build_wrapper::clean::clean_with_output(
                 system,
@@ -567,6 +591,16 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
     if configure_only || command_file.is_some() {
         invalidate_cache(&project);
     }
+    if command_file.is_some()
+        && let Some(system) = system_name
+            .as_deref()
+            .and_then(BuildSystem::parse)
+            .or_else(|| BuildSystem::detect(&project))
+        && let Ok(selected) =
+            select_target(&project, system, target.clone(), isolated, &environment)
+    {
+        invalidate_selected_cache(&project, system, &selected);
+    }
     let mut setup_marker = None;
     let mut detected_system = None;
     let mut cache_target = None;
@@ -603,6 +637,9 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
         let mut target = select_target(&project, system, target, isolated, &environment)?;
         if release_target {
             target = target.join("install-release");
+        }
+        if configure_only {
+            invalidate_selected_cache(&project, system, &target);
         }
         cache_target = Some(target.clone());
         setup_marker = system.setup_marker(&project, &target);
@@ -655,10 +692,13 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
     let staged_configure = configure_only && prepare_command.is_some();
     if !json && (!configure_only || staged_configure) {
         match detected_system {
-            Some(system) => progress::emit(format_args!("Build system: {system:?}")),
-            None => progress::emit(format_args!("Build system: Custom")),
+            Some(system) => progress::emit(format_args!(
+                "Build system: {system:?}, Environment: {environment}"
+            )),
+            None => progress::emit(format_args!(
+                "Build system: Custom, Environment: {environment}"
+            )),
         }
-        progress::emit(format_args!("Environment: {environment}"));
     }
     if configure_only && !staged_configure {
         let setup = commands
@@ -702,7 +742,15 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
     runner.setup_marker = setup_marker;
     let mut report = if !configure_only {
         if let (Some(system), Some(target)) = (detected_system, cache_target.as_deref()) {
-            run_cached_pipeline(&runner, system, target, &environment, output_mode, force)?
+            run_cached_pipeline(
+                &runner,
+                system,
+                target,
+                &environment,
+                output_mode,
+                force,
+                debug,
+            )?
         } else {
             run_pipeline(&runner, &project, output_mode).map_err(|e| e.to_string())?
         }
@@ -727,6 +775,14 @@ fn invalidate_cache(project: &Path) {
     }
 }
 
+fn invalidate_selected_cache(project: &Path, system: BuildSystem, target: &Path) {
+    if let Err(err) = build_wrapper::cache::invalidate_target(project, system, target) {
+        progress::emit(format_args!(
+            "Cannot invalidate selected validation cache: {err}"
+        ));
+    }
+}
+
 fn run_cached_pipeline(
     runner: &BltRunner,
     system: BuildSystem,
@@ -734,9 +790,9 @@ fn run_cached_pipeline(
     environment: &ExecutionEnvironment,
     output_mode: OutputMode,
     force: bool,
+    diagnostics: bool,
 ) -> Result<RunReport, String> {
     let json = !output_mode.is_live();
-    let diagnostics = !json || std::env::var_os("BUILD_WRAPPER_CACHE_DEBUG").is_some();
     let started = std::time::Instant::now();
     if diagnostics {
         progress::emit(format_args!("Cache: Opening validation state"));
@@ -745,10 +801,10 @@ fn run_cached_pipeline(
         match build_wrapper::cache::ValidationCache::new(runner, system, target, environment) {
             Ok(cache) => cache.with_diagnostics(diagnostics),
             Err(err) => {
-                if diagnostics {
+                if !json || diagnostics {
                     progress::emit(format_args!("Cache unavailable: {err}"));
                 }
-                invalidate_cache(&runner.project_dir);
+                invalidate_selected_cache(&runner.project_dir, system, target);
                 return run_pipeline(runner, &runner.project_dir, output_mode)
                     .map_err(|err| err.to_string());
             }
@@ -799,7 +855,7 @@ fn run_cached_pipeline(
         }
     };
     if let Err(err) = &before
-        && diagnostics
+        && (!json || diagnostics)
     {
         progress::emit(format_args!("Cache input unavailable: {err}"));
     }
@@ -813,7 +869,7 @@ fn run_cached_pipeline(
         }
         match cache.save(Some(&before), &report) {
             Ok(()) if diagnostics => progress::emit(format_args!("Validation receipt saved")),
-            Err(err) if diagnostics => {
+            Err(err) if !json || diagnostics => {
                 progress::emit(format_args!("Validation receipt not saved: {err}"))
             }
             _ => {}
@@ -1145,13 +1201,13 @@ fn discover(root: &Path) -> Result<Vec<(PathBuf, BuildSystem)>, String> {
 fn run_recursive(
     root: &Path,
     setup_mode: SetupMode,
-    mode: (OutputMode, bool),
+    mode: (OutputMode, bool, bool),
     isolated: bool,
     environment_mode: EnvironmentMode,
     pixi_env: Option<&str>,
     pixi_manifest: Option<&Path>,
 ) -> Result<bool, String> {
-    let (output_mode, force) = mode;
+    let (output_mode, force, debug) = mode;
     let json = !output_mode.is_live();
     let projects = discover(root)?;
     if projects.is_empty() {
@@ -1163,17 +1219,18 @@ fn run_recursive(
     for (index, (project, system)) in projects.into_iter().enumerate() {
         if !json {
             eprintln!(
-                "## [recursive {}/{}] {} ({:?})",
+                "## [recursive {}/{}] {}",
                 index + 1,
                 total,
-                project.display(),
-                system
+                project.display()
             );
         }
         let prepared = resolve_environment(&project, environment_mode, pixi_env, pixi_manifest)
             .and_then(|environment| {
                 if !json {
-                    progress::emit(format_args!("Environment: {environment}"));
+                    progress::emit(format_args!(
+                        "Build system: {system:?}, Environment: {environment}"
+                    ));
                 }
                 let target = select_target(&project, system, None, isolated, &environment)?;
                 let mut commands = system.commands(&project, &target);
@@ -1217,7 +1274,15 @@ fn run_recursive(
         }
         runner.setup_mode = setup_mode;
         runner.setup_marker = system.setup_marker(&project, &target);
-        match run_cached_pipeline(&runner, system, &target, &environment, output_mode, force) {
+        match run_cached_pipeline(
+            &runner,
+            system,
+            &target,
+            &environment,
+            output_mode,
+            force,
+            debug,
+        ) {
             Ok(report) => {
                 let success = report.succeeded();
                 if !success {
