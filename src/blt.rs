@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Witold Kaminski
 
 use crate::command::{BuildCommands, CommandSpec};
-use crate::process;
+use crate::process::{self, OutputMode};
 use crate::result::{RunReport, Stage, StageResult, StageStatus};
 use std::error::Error;
 use std::fmt;
@@ -91,7 +91,7 @@ impl BltRunner {
         &self,
         before_stage: impl FnMut(Stage),
     ) -> Result<RunReport, BuildError> {
-        self.run_internal(false, before_stage, |_| {})
+        self.run_with_output_mode(OutputMode::Capture, before_stage, |_| {})
     }
 
     /// Execute with inherited stdin/stdout/stderr. Observers receive stage
@@ -102,12 +102,12 @@ impl BltRunner {
         before_stage: impl FnMut(Stage),
         after_stage: impl FnMut(&StageResult),
     ) -> Result<RunReport, BuildError> {
-        self.run_internal(true, before_stage, after_stage)
+        self.run_with_output_mode(OutputMode::Live, before_stage, after_stage)
     }
 
-    fn run_internal(
+    pub fn run_with_output_mode(
         &self,
-        live: bool,
+        output_mode: OutputMode,
         mut before_stage: impl FnMut(Stage),
         mut after_stage: impl FnMut(&StageResult),
     ) -> Result<RunReport, BuildError> {
@@ -201,8 +201,12 @@ impl BltRunner {
                         before_stage(stage);
                         if stage == Stage::ProfileCheck {
                             // Capture the machine-readable listing even in live mode.
-                            let mut result =
-                                process::execute_stage(stage, command, &self.project_dir, false);
+                            let mut result = process::execute_stage_with_output(
+                                stage,
+                                command,
+                                &self.project_dir,
+                                OutputMode::Capture,
+                            );
                             if result.succeeded() {
                                 match profile_exists(&result.stdout) {
                                     Ok(exists) => default_profile_exists = exists,
@@ -212,12 +216,20 @@ impl BltRunner {
                                     }
                                 }
                             }
-                            if live && !result.stderr.is_empty() {
+                            if output_mode.is_live() && !result.stderr.is_empty() {
                                 eprint!("{}", result.stderr);
+                            }
+                            if output_mode.error_only() {
+                                result.stdout.clear();
                             }
                             result
                         } else {
-                            process::execute_stage(stage, command, &self.project_dir, live)
+                            process::execute_stage_with_output(
+                                stage,
+                                command,
+                                &self.project_dir,
+                                output_mode,
+                            )
                         }
                     }
                     Ok(false) => Self::skipped(stage),
@@ -263,7 +275,9 @@ impl BltRunner {
             let contents = match fs::read(&path) {
                 Ok(contents) => contents,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(err) => return Err(format!("cannot read Meson tests {}: {err}", path.display())),
+                Err(err) => {
+                    return Err(format!("cannot read Meson tests {}: {err}", path.display()));
+                }
             };
             let tests: Vec<serde_json::Value> = serde_json::from_slice(&contents)
                 .map_err(|err| format!("invalid Meson tests {}: {err}", path.display()))?;

@@ -8,11 +8,17 @@
 
 pub mod blt;
 pub mod build_system;
+pub mod cache;
+pub mod clean;
 pub mod clipboard;
 pub mod command;
 pub mod environment;
+pub mod git_latest;
+pub mod git_mrproper;
+pub mod hash;
 pub mod mux_system;
 pub mod process;
+pub mod progress;
 pub mod result;
 pub mod vc_system;
 

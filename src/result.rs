@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
     Update,
+    Latest,
+    Clean,
+    Mrproper,
     ProfileCheck,
     ProfileDetect,
     RecipeExport,
@@ -27,6 +30,8 @@ pub enum StageStatus {
     /// A prior stage failed, so this stage was not attempted.
     NotRun,
     Succeeded,
+    /// A matching persistent validation receipt proves the stage is current.
+    UpToDate,
     Failed,
 }
 
@@ -46,7 +51,7 @@ pub struct StageResult {
 
 impl StageResult {
     pub fn succeeded(&self) -> bool {
-        matches!(self.status, StageStatus::Succeeded | StageStatus::Skipped)
+        matches!(self.status, StageStatus::Succeeded | StageStatus::Skipped | StageStatus::UpToDate)
     }
 }
 

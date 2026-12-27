@@ -8,6 +8,32 @@ use std::path::Path;
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::time::Instant;
 
+/// Controls user-visible subprocess streams, independently of internal probes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputMode {
+    Capture,
+    CaptureErrors,
+    Live,
+    LiveErrors,
+}
+
+impl OutputMode {
+    pub fn from_flags(json: bool, error_only: bool) -> Self {
+        match (json, error_only) {
+            (true, false) => Self::Capture,
+            (true, true) => Self::CaptureErrors,
+            (false, false) => Self::Live,
+            (false, true) => Self::LiveErrors,
+        }
+    }
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::Live | Self::LiveErrors)
+    }
+    pub fn error_only(self) -> bool {
+        matches!(self, Self::LiveErrors | Self::CaptureErrors)
+    }
+}
+
 fn prepare(command: &CommandSpec, cwd: &Path) -> io::Result<Command> {
     if command.program.is_empty() {
         return Err(io::Error::new(
@@ -41,22 +67,40 @@ pub fn execute_inherited(command: &CommandSpec, cwd: &Path) -> io::Result<ExitSt
         .status()
 }
 
-pub(crate) fn execute_stage(
-    stage: Stage,
-    cmd: &CommandSpec,
+/// Execute a user-facing command with the selected stream policy. Internal
+/// queries must use `execute` so their machine-readable stdout is retained.
+pub fn execute_with_output(
+    command: &CommandSpec,
     cwd: &Path,
-    live: bool,
-) -> StageResult {
-    let start = Instant::now();
-    let output = if live {
-        execute_inherited(cmd, cwd).map(|status| Output {
+    mode: OutputMode,
+) -> io::Result<Output> {
+    let mut child = prepare(command, cwd)?;
+    if mode.error_only() {
+        child.stdout(Stdio::null());
+    }
+    if mode.is_live() {
+        child.stdin(Stdio::inherit()).stderr(Stdio::inherit());
+        if !mode.error_only() {
+            child.stdout(Stdio::inherit());
+        }
+        child.status().map(|status| Output {
             status,
             stdout: Vec::new(),
             stderr: Vec::new(),
         })
     } else {
-        execute(cmd, cwd)
-    };
+        child.output()
+    }
+}
+
+pub(crate) fn execute_stage_with_output(
+    stage: Stage,
+    cmd: &CommandSpec,
+    cwd: &Path,
+    mode: OutputMode,
+) -> StageResult {
+    let start = Instant::now();
+    let output = execute_with_output(cmd, cwd, mode);
     let duration_ms = start.elapsed().as_millis();
     match output {
         Ok(output) => StageResult {

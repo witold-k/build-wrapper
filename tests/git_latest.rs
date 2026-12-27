@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Witold Kaminski
+
+#![cfg(unix)]
+
+use build_wrapper::{RunReport, Stage, StageStatus};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+fn git_command(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid");
+    command
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = git_command(dir).args(args).output().unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .trim_end()
+        .to_owned()
+}
+
+fn commit(dir: &Path, content: &str, timestamp: &str) -> String {
+    fs::write(dir.join("payload"), content).unwrap();
+    git(dir, &["add", "."]);
+    let output = git_command(dir)
+        .env("GIT_AUTHOR_DATE", timestamp)
+        .env("GIT_COMMITTER_DATE", timestamp)
+        .args(["commit", "-m", content])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+struct Repos {
+    root: PathBuf,
+    origin: PathBuf,
+    other: PathBuf,
+    checkout: PathBuf,
+}
+
+impl Repos {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "build-wrapper-latest-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let origin = root.join("origin");
+        let other = root.join("other");
+        let checkout = root.join("checkout");
+        fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "-b", "main"]);
+        fs::write(origin.join("Makefile"), "all:\n\t@cat payload\n").unwrap();
+        commit(&origin, "base", "2020-01-01T00:00:00Z");
+        git(&root, &["clone", "origin", "other"]);
+        git(&root, &["clone", "origin", "checkout"]);
+        git(
+            &checkout,
+            &["remote", "add", "other", other.to_str().unwrap()],
+        );
+        Self {
+            root,
+            origin,
+            other,
+            checkout,
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_build-wrapper"))
+            .current_dir(&self.checkout)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["--latest", "--environment", "native", "--json"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn head(&self) -> String {
+        git(&self.checkout, &["rev-parse", "HEAD"])
+    }
+    fn branch(&self) -> String {
+        git(&self.checkout, &["branch", "--show-current"])
+    }
+}
+
+impl Drop for Repos {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn report(output: Output, success: bool) -> RunReport {
+    assert_eq!(
+        output.status.code(),
+        Some(if success { 0 } else { 1 }),
+        "{output:?}"
+    );
+    let report: RunReport = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report.stages[0].stage, Stage::Latest);
+    assert_eq!(report.succeeded(), success);
+    if !success {
+        assert!(
+            report.stages[1..]
+                .iter()
+                .all(|s| s.status == StageStatus::NotRun)
+        );
+    }
+    report
+}
+
+#[test]
+fn latest_fetches_every_remote_and_branch_prunes_and_builds_selected_tip() {
+    let r = Repos::new();
+    git(&r.origin, &["switch", "-c", "stale"]);
+    commit(&r.origin, "stale", "2025-01-01T00:00:00Z");
+    git(&r.checkout, &["fetch", "origin"]);
+    git(&r.origin, &["switch", "main"]);
+    git(&r.origin, &["branch", "-D", "stale"]);
+    commit(&r.origin, "origin-new", "2021-01-01T00:00:00Z");
+    // Neither the remote's normal fetch refspec nor fetch --all would
+    // discover this new branch.
+    git(
+        &r.checkout,
+        &[
+            "config",
+            "remote.other.fetch",
+            "+refs/heads/main:refs/remotes/other/main",
+        ],
+    );
+    git(
+        &r.checkout,
+        &["config", "remote.other.skipFetchAll", "true"],
+    );
+    git(&r.other, &["switch", "-c", "feature/newest"]);
+    let expected = commit(&r.other, "winner", "2022-01-01T00:00:00Z");
+    let result = report(r.run(&[]), true);
+    assert_eq!(r.branch(), "feature/newest");
+    assert_eq!(r.head(), expected);
+    assert_eq!(result.stages[2].stdout, "winner");
+    assert!(
+        result.stages[0]
+            .stderr
+            .contains("Latest remote branch: other/feature/newest")
+    );
+    assert!(
+        result.stages[0]
+            .stderr
+            .contains(&format!("Commit: {expected}"))
+    );
+    assert_eq!(
+        git(&r.checkout, &["config", "branch.feature/newest.remote"]),
+        "other"
+    );
+    assert_eq!(
+        git(&r.checkout, &["config", "branch.feature/newest.merge"]),
+        "refs/heads/feature/newest"
+    );
+    assert!(git(&r.checkout, &["branch", "-r", "--list", "origin/stale"]).is_empty());
+
+    // Already-fetched branches still participate. Next run fast-forwards
+    // an existing local branch when the selected remote branch advances.
+    report(r.run(&[]), true);
+    let next = commit(&r.other, "next", "2023-01-01T00:00:00Z");
+    report(r.run(&[]), true);
+    assert_eq!(r.head(), next);
+}
+
+#[test]
+fn newest_same_name_from_other_remote_preserves_current_tracking_branch() {
+    let r = Repos::new();
+    let old = r.head();
+    let expected = commit(&r.other, "other-main", "2022-01-01T00:00:00Z");
+    report(r.run(&[]), true);
+    assert_eq!(r.branch(), "latest/other/main");
+    assert_eq!(r.head(), expected);
+    assert_eq!(git(&r.checkout, &["rev-parse", "refs/heads/main"]), old);
+    assert_eq!(
+        git(&r.checkout, &["config", "branch.main.remote"]),
+        "origin"
+    );
+    // Equal dates and tips prefer the current upstream, not origin.
+    git(&r.origin, &["fetch", r.other.to_str().unwrap(), "main"]);
+    git(&r.origin, &["merge", "--ff-only", "FETCH_HEAD"]);
+    report(r.run(&[]), true);
+    assert_eq!(r.branch(), "latest/other/main");
+}
+
+#[test]
+fn refuses_dirty_ahead_and_failed_remote_without_building() {
+    let r = Repos::new();
+    let base = r.head();
+    git(&r.origin, &["switch", "-c", "winner"]);
+    commit(&r.origin, "remote", "2022-01-01T00:00:00Z");
+    fs::write(r.checkout.join("payload"), "uncommitted").unwrap();
+    let failure = report(r.run(&[]), false);
+    assert_eq!(r.head(), base);
+    assert!(
+        failure.stages[0]
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("clean tracked")
+    );
+    assert_eq!(
+        fs::read_to_string(r.checkout.join("payload")).unwrap(),
+        "uncommitted"
+    );
+    git(&r.checkout, &["restore", "payload"]);
+    git(
+        &r.checkout,
+        &[
+            "remote",
+            "set-url",
+            "other",
+            r.root.join("missing").to_str().unwrap(),
+        ],
+    );
+    report(r.run(&[]), false);
+    assert_eq!(r.head(), base);
+    git(
+        &r.checkout,
+        &["remote", "set-url", "other", r.other.to_str().unwrap()],
+    );
+    report(r.run(&[]), true);
+    let local = commit(&r.checkout, "local-only", "2023-01-01T00:00:00Z");
+    let failure = report(r.run(&[]), false);
+    assert!(
+        failure.stages[0]
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("ahead of or diverged")
+    );
+    assert_eq!(r.head(), local);
+}
+
+#[test]
+fn preserves_untracked_files_and_rejects_checkout_overwriting_them() {
+    let r = Repos::new();
+    let base = r.head();
+    git(&r.origin, &["switch", "-c", "winner"]);
+    fs::write(r.origin.join("new-file"), "remote file").unwrap();
+    commit(&r.origin, "remote", "2022-01-01T00:00:00Z");
+    fs::write(r.checkout.join("new-file"), "local file").unwrap();
+    report(r.run(&[]), false);
+    assert_eq!(r.head(), base);
+    assert_eq!(
+        fs::read_to_string(r.checkout.join("new-file")).unwrap(),
+        "local file"
+    );
+    fs::rename(r.checkout.join("new-file"), r.checkout.join("unrelated")).unwrap();
+    report(r.run(&[]), true);
+    assert_eq!(
+        fs::read_to_string(r.checkout.join("unrelated")).unwrap(),
+        "local file"
+    );
+}
+
+#[test]
+fn rejects_incompatible_options_and_non_git_projects() {
+    let r = Repos::new();
+    for flag in ["--update", "--clean", "--configure", "--recursive"] {
+        assert_eq!(r.run(&[flag]).status.code(), Some(2));
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_build-wrapper"))
+        .current_dir(&r.root)
+        .arg("--latest")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}

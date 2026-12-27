@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Witold Kaminski
 
 //! Version control is independent of the build system and toolchain environment.
+use crate::process::OutputMode;
 use crate::{CommandSpec, Stage, StageResult, StageStatus, process};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -115,6 +116,15 @@ impl VcSystem {
     /// streams. This must precede build-system/Pixi discovery: source manifests
     /// may change. The result uses the same stage schema as the build pipeline.
     pub fn update(self, project: &Path, remote: Option<&str>, live: bool) -> StageResult {
+        self.update_with_output(project, remote, OutputMode::from_flags(!live, false))
+    }
+    pub fn update_with_output(
+        self,
+        project: &Path,
+        remote: Option<&str>,
+        mode: OutputMode,
+    ) -> StageResult {
+        crate::progress::init();
         let start = Instant::now();
         let mut result = match self.update_command(project, remote) {
             Ok(command) => {
@@ -125,10 +135,15 @@ impl VcSystem {
                 });
                 if let Some(remote) = prune {
                     let fetch = CommandSpec::new("git").args(["fetch", "--prune", remote]);
-                    let fetched = process::execute_stage(Stage::Update, &fetch, project, live);
+                    let fetched =
+                        process::execute_stage_with_output(Stage::Update, &fetch, project, mode);
                     if fetched.status == StageStatus::Succeeded {
-                        let mut pulled =
-                            process::execute_stage(Stage::Update, &command, project, live);
+                        let mut pulled = process::execute_stage_with_output(
+                            Stage::Update,
+                            &command,
+                            project,
+                            mode,
+                        );
                         pulled.stdout.insert_str(0, &fetched.stdout);
                         pulled.stderr.insert_str(0, &fetched.stderr);
                         pulled
@@ -136,7 +151,7 @@ impl VcSystem {
                         fetched
                     }
                 } else {
-                    process::execute_stage(Stage::Update, &command, project, live)
+                    process::execute_stage_with_output(Stage::Update, &command, project, mode)
                 }
             }
             Err(error) => StageResult {
@@ -153,11 +168,17 @@ impl VcSystem {
         if self == Self::Git {
             let revision = match git_revision(project) {
                 Ok((branch, commit)) => {
-                    format!("## [BLT] Branch: {branch}\n## [BLT] Commit: {commit}\n")
+                    format!(
+                        "{}{}",
+                        crate::progress::line(format_args!("Branch: {branch}")),
+                        crate::progress::line(format_args!("Commit: {commit}"))
+                    )
                 }
-                Err(error) => format!("## [BLT] Git revision unavailable: {error}\n"),
+                Err(error) => {
+                    crate::progress::line(format_args!("Git revision unavailable: {error}"))
+                }
             };
-            if live {
+            if mode.is_live() {
                 eprint!("{revision}");
             }
             if !result.stderr.is_empty() && !result.stderr.ends_with('\n') {
@@ -181,17 +202,18 @@ fn has_remote_fetch_refspec(project: &Path, remote: &str) -> bool {
     .is_ok_and(|output| output.status.success())
 }
 
-fn git_revision(project: &Path) -> Result<(String, String), String> {
+pub(crate) fn git_revision(project: &Path) -> Result<(String, String), String> {
     fn query(project: &Path, args: &[&str]) -> Result<String, String> {
-        let output = process::execute(
-            &CommandSpec::new("git").args(args.iter().copied()),
-            project,
-        )
-        .map_err(|error| error.to_string())?;
+        let output = process::execute(&CommandSpec::new("git").args(args.iter().copied()), project)
+            .map_err(|error| error.to_string())?;
         if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).trim_end().to_owned());
+            return Err(String::from_utf8_lossy(&output.stderr)
+                .trim_end()
+                .to_owned());
         }
-        Ok(String::from_utf8_lossy(&output.stdout).trim_end().to_owned())
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .trim_end()
+            .to_owned())
     }
     let branch = query(project, &["branch", "--show-current"])?;
     let commit = query(project, &["rev-parse", "--verify", "HEAD"])?;

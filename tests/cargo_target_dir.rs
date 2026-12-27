@@ -206,3 +206,29 @@ fn recursive_cargo_builds_use_the_workspace_target_directory() {
         }
     }
 }
+
+#[test]
+fn clean_removes_real_cargo_configured_workspace_target() {
+    let workspace = Workspace::new();
+    let configured = workspace.0.join("configured output");
+    fs::create_dir(workspace.0.join(".cargo")).unwrap();
+    fs::write(
+        workspace.0.join(".cargo/config.toml"),
+        "[build]\ntarget-dir = 'configured output'\n",
+    )
+    .unwrap();
+    let mut command = workspace.cli();
+    command.args(["--environment", "native"]);
+    assert_target(command.output().unwrap(), &configured);
+    let output = command.arg("--clean").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: RunReport = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report.stages.len(), 1);
+    assert_eq!(report.stages[0].stage, build_wrapper::Stage::Clean);
+    assert_eq!(
+        report.stages[0].command.as_ref().unwrap().args,
+        ["clean", "--target-dir", configured.to_str().unwrap()]
+    );
+    assert!(!configured.exists());
+    assert!(workspace.0.join("member/src/lib.rs").exists());
+}

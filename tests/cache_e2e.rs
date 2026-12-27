@@ -1,0 +1,766 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Witold Kaminski
+
+#![cfg(unix)]
+
+use build_wrapper::{RunReport, Stage, StageStatus};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct Fixture {
+    root: PathBuf,
+    project: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "build-wrapper-cache-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir(root.join("bin")).unwrap();
+        fs::create_dir(root.join("home")).unwrap();
+        fs::create_dir(root.join("cargo-home")).unwrap();
+        fs::create_dir(root.join("conan-home")).unwrap();
+        fs::create_dir(root.join("installed")).unwrap();
+        Self {
+            root: root.canonicalize().unwrap(),
+            project: project.canonicalize().unwrap(),
+        }
+    }
+
+    fn file(&self, path: &str, content: &str) {
+        let path = self.project.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn tool(&self, name: &str, body: &str) {
+        let path = self.root.join("bin").join(name);
+        fs::write(&path, format!("#!/bin/sh\nset -e\n{body}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn command(&self) -> Command {
+        let mut path = vec![self.root.join("bin")];
+        path.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_build-wrapper"));
+        cmd.current_dir(&self.project)
+            .env("HOME", self.root.join("home"))
+            .env("CARGO_HOME", self.root.join("cargo-home"))
+            .env("CARGO_INSTALL_ROOT", self.root.join("installed"))
+            .env("CONAN_HOME", self.root.join("conan-home"))
+            .env("PATH", std::env::join_paths(path).unwrap())
+            .env("CALLS", self.root.join("calls"))
+            .env("FAIL", self.root.join("fail"))
+            .env("ARTIFACT_ROOT", self.root.join("installed"))
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .args(["--environment", "native", "--json"]);
+        // rustup's default home follows HOME, keep the actual toolchain.
+        if std::env::var_os("RUSTUP_HOME").is_none()
+            && let Some(home) = std::env::var_os("HOME")
+        {
+            cmd.env("RUSTUP_HOME", PathBuf::from(home).join(".rustup"));
+        }
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> RunReport {
+        let output = self.command().args(args).output().unwrap();
+        report(output, true)
+    }
+
+    fn calls(&self) -> String {
+        fs::read_to_string(self.root.join("calls")).unwrap_or_default()
+    }
+
+    fn receipt(&self) -> PathBuf {
+        self.project.join(".build-wrapper-cache/state.json")
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn report(output: Output, success: bool) -> RunReport {
+    assert_eq!(output.status.success(), success, "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"))
+}
+
+fn status(report: &RunReport, stage: Stage) -> StageStatus {
+    report
+        .stages
+        .iter()
+        .find(|r| r.stage == stage)
+        .unwrap()
+        .status
+}
+
+fn assert_hit(f: &Fixture, args: &[&str], install: bool) {
+    assert!(
+        f.receipt().is_file(),
+        "missing validation receipt for {args:?}"
+    );
+    let calls = f.calls();
+    let result = f.run(args);
+    assert_eq!(
+        status(&result, Stage::Build),
+        StageStatus::UpToDate,
+        "{result:?}"
+    );
+    if install {
+        assert_eq!(status(&result, Stage::Install), StageStatus::UpToDate);
+    }
+    assert_eq!(f.calls(), calls, "a cache hit must not execute a stage");
+    assert!(result.succeeded());
+}
+
+fn assert_executed(report: RunReport) {
+    assert_eq!(
+        status(&report, Stage::Build),
+        StageStatus::Succeeded,
+        "{report:?}"
+    );
+}
+
+// One end-to-end CLI matrix exercises every built-in backend; the native
+// tools are stand-ins with real output and install evidence. Separate tests
+// below use actual Cargo and optional CMake/Meson executables.
+#[test]
+fn caches_every_backend_forces_and_invalidates_changed_outputs() {
+    for profile in [
+        "cargo", "cmake", "meson", "conan", "maven", "make", "just", "lake", "bitbake",
+    ] {
+        let f = Fixture::new();
+        f.file("source.txt", "original");
+        let (target, args, install) = match profile {
+            "cargo" => {
+                f.file(
+                    "Cargo.toml",
+                    "[package]\nname='cache-stub'\nversion='0.1.0'\n",
+                );
+                let metadata = serde_json::json!({"target_directory": f.project.join("target"), "workspace_root": f.project, "packages":[{"manifest_path": f.project.join("Cargo.toml"),"source":null}]}).to_string();
+                f.tool("cargo", &format!(r#"
+case "$1" in
+metadata) printf '%s\n' '{metadata}'; exit 0;;
+-V) printf 'cargo 1.99\n'; exit 0;;
+esac
+echo "$1" >> "$CALLS"
+test ! -f "$FAIL"
+case "$1" in
+build) mkdir -p target; echo artifact > target/artifact;;
+install) mkdir -p "$ARTIFACT_ROOT/bin"; echo binary > "$ARTIFACT_ROOT/bin/cache-stub"; printf '{{"installs":{{"cache-stub 0.1.0 (path+file://%s)":{{"bins":["cache-stub"]}}}}}}\n' "$PWD" > "$ARTIFACT_ROOT/.crates2.json";;
+clean) rm -rf target;;
+esac"#));
+                ("target", vec!["--install"], true)
+            }
+            "cmake" => {
+                f.file("CMakeLists.txt", "project(stub)\n");
+                f.tool("cmake", r#"
+echo "$1" >> "$CALLS"; test ! -f "$FAIL"
+case "$1" in
+-S) mkdir -p build; echo configured > build/CMakeCache.txt;;
+--build) if [ "$3" = --target ]; then exit 0; fi; echo artifact > build/artifact;;
+--install) echo installed > "$ARTIFACT_ROOT/stub"; printf '%s\n' "$ARTIFACT_ROOT/stub" > build/install_manifest.txt;;
+esac"#);
+                f.tool("ctest", "echo test >> \"$CALLS\"; test ! -f \"$FAIL\"");
+                ("build", vec!["--install"], true)
+            }
+            "meson" => {
+                f.file("meson.build", "project('stub')\n");
+                f.tool("meson", r#"
+echo "$1" >> "$CALLS"; test ! -f "$FAIL"
+case "$1" in
+setup) mkdir -p build/meson-private build/meson-info; echo config > build/meson-private/coredata.dat; echo '[{"name":"lint"}]' > build/meson-info/intro-targets.json; echo '[{"name":"check"}]' > build/meson-info/intro-tests.json;;
+compile) echo artifact > build/artifact;;
+install) mkdir -p build/meson-logs; echo installed > "$ARTIFACT_ROOT/stub"; printf '%s\n' "$ARTIFACT_ROOT/stub" > build/meson-logs/install-log.txt;;
+esac"#);
+                ("build", vec!["--install"], true)
+            }
+            "conan" => {
+                f.file("conanfile.py", "# stub recipe\n");
+                f.tool(
+                    "conan",
+                    r#"
+echo "$1" >> "$CALLS"; test ! -f "$FAIL"
+case "$1" in
+profile) echo '["default"]';;
+install) mkdir -p build/install-release; echo configured > build/install-release/config;;
+build) echo artifact > build/install-release/artifact;;
+export-pkg) mkdir -p "$CONAN_HOME/p/pkg"; echo installed > "$CONAN_HOME/p/pkg/binary";;
+esac"#,
+                );
+                ("build/install-release", vec!["--install"], true)
+            }
+            "maven" => {
+                f.file("pom.xml", "<project/>");
+                f.tool("mvn", "echo \"$1\" >> \"$CALLS\"; test ! -f \"$FAIL\"; mkdir -p target; echo artifact > target/artifact");
+                ("target", vec![], false)
+            }
+            "make" => {
+                f.file("Makefile", "all:\n");
+                f.tool("make","echo make >> \"$CALLS\"; test ! -f \"$FAIL\"; if [ \"$1\" != clean ]; then mkdir -p build; echo artifact > build/artifact; fi");
+                ("build", vec![], false)
+            }
+            "just" => {
+                f.file("Justfile", "build:\n");
+                f.tool("just","echo \"$1\" >> \"$CALLS\"; test ! -f \"$FAIL\"; mkdir -p target; echo artifact > target/artifact");
+                ("target", vec![], false)
+            }
+            "lake" => {
+                f.file("lakefile.lean", "-- stub");
+                f.tool("lake","echo \"$1\" >> \"$CALLS\"; test ! -f \"$FAIL\"; mkdir -p .lake/build; echo artifact > .lake/build/artifact");
+                (".lake/build", vec![], false)
+            }
+            "bitbake" => {
+                f.file("conf/local.conf", "");
+                f.file("conf/bblayers.conf", "");
+                f.tool("bitbake","echo \"$1\" >> \"$CALLS\"; test ! -f \"$FAIL\"; mkdir -p tmp; echo artifact > tmp/artifact");
+                (
+                    "tmp",
+                    vec!["--recipe", "image", "--test-task", "check"],
+                    false,
+                )
+            }
+            _ => unreachable!(),
+        };
+        assert_executed(f.run(&args));
+        assert_hit(&f, &args, install);
+        let mut forced = args.clone();
+        forced.push("--force");
+        assert_executed(f.run(&forced));
+        assert_hit(&f, &args, install);
+
+        f.file("source.txt", "edited without commit");
+        assert_executed(f.run(&args));
+        assert_hit(&f, &args, install);
+        fs::remove_file(f.project.join(target).join("artifact")).unwrap();
+        assert_executed(f.run(&args));
+        assert_hit(&f, &args, install);
+
+        // A failed forced run invalidates the previously valid receipt.
+        fs::write(f.root.join("fail"), "fail").unwrap();
+        let failed = report(f.command().args(&forced).output().unwrap(), false);
+        assert!(failed.first_failure().is_some());
+        assert!(!f.receipt().exists());
+        fs::remove_file(f.root.join("fail")).unwrap();
+        assert_executed(f.run(&args));
+    }
+}
+
+#[test]
+fn actual_cargo_install_reuses_validation_and_detects_missing_binary() {
+    let f = Fixture::new();
+    f.file(
+        "Cargo.toml",
+        "[package]\nname='cache-actual'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    f.file("src/main.rs", "fn main() { println!(\"hello\"); }\n");
+    let args = ["--install"];
+    assert_executed(f.run(&args));
+    assert!(
+        f.receipt().is_file(),
+        "first successful real Cargo install should create receipt"
+    );
+    assert_hit(&f, &args, true);
+    let installed = f.root.join("installed/bin/cache-actual");
+    assert!(installed.is_file());
+    fs::remove_file(&installed).unwrap();
+    let result = f.run(&args);
+    assert_eq!(status(&result, Stage::Install), StageStatus::Succeeded);
+    assert!(installed.is_file());
+    assert_hit(&f, &args, true);
+    f.run(&["--clean"]);
+    assert!(!f.receipt().exists());
+    assert_executed(f.run(&args));
+}
+
+#[test]
+fn cache_distinguishes_options_environment_and_installed_artifacts() {
+    let f = Fixture::new();
+    f.file("Makefile", "all:\n");
+    f.tool("make","echo make >> \"$CALLS\"; test ! -f \"$FAIL\"; mkdir -p build; echo artifact > build/artifact");
+    assert_executed(f.run(&[]));
+    assert_hit(&f, &[], false);
+    let changed = report(
+        f.command()
+            .env("CACHE_TEST_NEW_SETTING", "yes")
+            .output()
+            .unwrap(),
+        true,
+    );
+    assert_executed(changed);
+    assert_executed(f.run(&[]));
+    assert_executed(f.run(&["--no-setup"]));
+    assert_hit(&f, &["--no-setup"], false);
+    f.run(&["--clean"]);
+    assert!(!f.receipt().is_file());
+    assert_executed(f.run(&[]));
+}
+
+fn available(tool: &str) -> bool {
+    Command::new(tool)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[test]
+fn actual_cmake_and_meson_installations_are_cached_and_repaired() {
+    for profile in ["cmake", "meson"] {
+        if !available(profile) || !available("ninja") || !available("cc") {
+            eprintln!("SKIP actual {profile} cache test: missing toolchain");
+            continue;
+        }
+        let f = Fixture::new();
+        f.file("main.c", "int main(void) { return 0; }\n");
+        let prefix = f.root.join("installed");
+        let configure = if profile == "cmake" {
+            f.file("CMakeLists.txt", "cmake_minimum_required(VERSION 3.16)\nproject(cacheprobe C)\nadd_executable(cacheprobe main.c)\nenable_testing()\nadd_test(NAME probe COMMAND cacheprobe)\ninstall(TARGETS cacheprobe DESTINATION bin)\n");
+            format!("-DCMAKE_INSTALL_PREFIX={}", prefix.display())
+        } else {
+            f.file("meson.build", "project('cacheprobe', 'c')\nprobe = executable('cacheprobe', 'main.c', install: true)\ntest('probe', probe)\n");
+            format!("--prefix={}", prefix.display())
+        };
+        let args = ["--install", "--configure-arg", configure.as_str()];
+        assert_executed(f.run(&args));
+        assert_hit(&f, &args, true);
+        let installed = prefix.join("bin/cacheprobe");
+        assert!(installed.exists());
+        fs::remove_file(&installed).unwrap();
+        let result = f.run(&args);
+        assert_eq!(status(&result, Stage::Install), StageStatus::Succeeded);
+        assert!(installed.exists());
+        assert_hit(&f, &args, true);
+    }
+}
+
+#[test]
+fn actual_conan_installation_is_cached() {
+    if !available("conan") || !available("meson") || !available("ninja") || !available("cc") {
+        eprintln!("SKIP actual Conan cache test: missing toolchain");
+        return;
+    }
+    let f = Fixture::new();
+    let output = Command::new("conan")
+        .current_dir(&f.project)
+        .env("CONAN_HOME", f.root.join("conan-home"))
+        .args(["profile", "detect"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    // Initialize the remote inventory too, so no implicit configuration
+    // change occurs during the first measured validation.
+    let output = Command::new("conan")
+        .current_dir(&f.project)
+        .env("CONAN_HOME", f.root.join("conan-home"))
+        .args(["remote", "list"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    f.file(
+        "conanfile.py",
+        r#"from conan import ConanFile
+from conan.tools.meson import Meson, MesonToolchain
+class CacheProbe(ConanFile):
+    name = "cacheprobe"
+    version = "1.0"
+    settings = "os", "compiler", "build_type", "arch"
+    def layout(self):
+        self.folders.build = "meson"
+    def generate(self):
+        MesonToolchain(self).generate()
+    def build(self):
+        meson = Meson(self)
+        meson.configure()
+        meson.build()
+    def package(self):
+        Meson(self).install()
+"#,
+    );
+    f.file("meson.build", "project('cacheprobe', 'c')\nprobe = executable('cacheprobe', 'main.c', install: true)\ntest('probe', probe)\n");
+    f.file("main.c", "int main(void) { return 0; }\n");
+    let args = ["--install"];
+    assert_executed(f.run(&args));
+    assert_hit(&f, &args, true);
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let o = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "git {args:?}: {o:?}");
+}
+
+fn init_remote(f: &Fixture) {
+    git(&f.project, &["init", "-b", "main"]);
+    git(&f.project, &["add", "."]);
+    git(&f.project, &["commit", "-m", "initial"]);
+    let remote = f.root.join("remote");
+    git(
+        &f.root,
+        &[
+            "clone",
+            "--bare",
+            f.project.to_str().unwrap(),
+            remote.to_str().unwrap(),
+        ],
+    );
+    git(
+        &f.project,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(&f.project, &["fetch", "origin"]);
+    git(
+        &f.project,
+        &["branch", "--set-upstream-to=origin/main", "main"],
+    );
+}
+
+#[test]
+fn update_of_unchanged_git_checkout_keeps_cache_and_mrproper_removes_it() {
+    let f = Fixture::new();
+    f.file("Makefile", "all:\n");
+    f.file(".gitignore", "build/\n.build-wrapper-cache/\n");
+    f.tool("make","echo make >> \"$CALLS\"; if [ \"$1\" != clean ]; then mkdir -p build; echo artifact > build/artifact; fi");
+    init_remote(&f);
+    assert_executed(f.run(&["--update"]));
+    assert_hit(&f, &["--update"], false);
+    assert_hit(&f, &["--latest"], false);
+    f.run(&["--mrproper"]);
+    assert!(!f.receipt().exists());
+    assert_executed(f.run(&["--update"]));
+}
+
+#[test]
+fn recursive_force_and_corrupt_receipt_are_handled() {
+    let f = Fixture::new();
+    f.file("Makefile", "all:\n");
+    f.tool(
+        "make",
+        "echo make >> \"$CALLS\"; mkdir -p build; echo artifact > build/artifact",
+    );
+    let run = |args: &[&str]| {
+        let o = f
+            .command()
+            .args(["--recursive"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        let report: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        let result: RunReport =
+            serde_json::from_value(report["projects"][0]["report"].clone()).unwrap();
+        status(&result, Stage::Build)
+    };
+    assert_eq!(run(&[]), StageStatus::Succeeded);
+    assert_eq!(run(&[]), StageStatus::UpToDate);
+    assert_eq!(run(&["--force"]), StageStatus::Succeeded);
+    fs::write(f.receipt(), "{invalid json").unwrap();
+    assert_eq!(run(&[]), StageStatus::Succeeded);
+}
+
+#[test]
+fn cargo_path_dependency_outside_project_invalidates_receipt() {
+    let f = Fixture::new();
+    let dependency = f.root.join("dep");
+    fs::create_dir_all(dependency.join("src")).unwrap();
+    fs::write(
+        dependency.join("Cargo.toml"),
+        "[package]\nname='cachedep'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    fs::write(
+        dependency.join("src/lib.rs"),
+        "pub fn value() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    f.file("Cargo.toml", "[package]\nname='cache-user'\nversion='0.1.0'\nedition='2024'\n[dependencies]\ncachedep = { path = '../dep' }\n");
+    f.file(
+        "src/main.rs",
+        "fn main() { println!(\"{}\", cachedep::value()); }\n",
+    );
+    assert_executed(f.run(&[]));
+    assert_hit(&f, &[], false);
+    fs::write(
+        dependency.join("src/lib.rs"),
+        "pub fn value() -> u32 { 2 }\n",
+    )
+    .unwrap();
+    assert_executed(f.run(&[]));
+    assert_hit(&f, &[], false);
+}
+
+#[test]
+fn pixi_cache_fingerprints_effective_environment_and_package_inventory() {
+    let f = Fixture::new();
+    f.file("Makefile", "all:\n");
+    f.file("pixi.toml", "[workspace]\nname='fixture'\n");
+    f.file("pixi.lock", "locked");
+    let prefix = f.root.join("pixi-env");
+    fs::create_dir_all(prefix.join("conda-meta")).unwrap();
+    fs::write(prefix.join("conda-meta/tool.json"), "first version").unwrap();
+    f.tool(
+        "make",
+        "echo make >> \"$CALLS\"; mkdir -p build; echo artifact > build/artifact",
+    );
+    f.tool(
+        "pixi",
+        r#"
+test "$1" = run; shift
+test "$1" = --manifest-path; shift 2
+test "$1" = --executable; shift
+test "$1" = --; shift
+export CONDA_PREFIX="$TEST_PIXI_PREFIX"
+exec "$@""#,
+    );
+    let run = || {
+        let o = f
+            .command()
+            .env("PIXI_BIN", f.root.join("bin/pixi"))
+            .env("TEST_PIXI_PREFIX", &prefix)
+            .args(["--environment", "pixi"])
+            .output()
+            .unwrap();
+        report(o, true)
+    };
+    assert_executed(run());
+    assert_eq!(status(&run(), Stage::Build), StageStatus::UpToDate);
+    fs::write(prefix.join("conda-meta/tool.json"), "second version").unwrap();
+    assert_executed(run());
+    assert_eq!(status(&run(), Stage::Build), StageStatus::UpToDate);
+}
+
+#[test]
+fn cargo_install_with_missing_foreign_platform_dependencies_and_shared_target() {
+    let f = Fixture::new();
+    f.file(
+        "Cargo.toml",
+        "[package]\nname='cache-native-only'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    f.file("src/main.rs", "fn main() {}\n");
+    f.file(
+        ".cargo/config.toml",
+        "[build]\ntarget-dir='../shared-target'\n",
+    );
+    f.file(".gitignore", "Cargo.lock\n.build-wrapper-cache/\n");
+    init_remote(&f);
+    f.tool("tmux", "printf 'pane output\\n'");
+    f.tool("wl-copy", "cat > \"$CLIP_FILE\"");
+    f.tool("pbcopy", "cat > \"$CLIP_FILE\"");
+    // Real native Cargo build, but emulate an offline cache lacking a crate
+    // used only on another platform. This must not disable validation.
+    f.tool(
+        "cargo",
+        r#"
+if [ "$1" = metadata ]; then
+    case " $* " in
+        *' --no-deps '*) ;;
+        *' --filter-platform '*) echo filtered >> "$CALLS";;
+        *) echo 'failed to download foreign dependency in offline mode' >&2; exit 101;;
+    esac
+else
+    echo "$1" >> "$NATIVE_CALLS"
+fi
+exec "$REAL_CARGO" "$@"
+"#,
+    );
+    let native_calls = f.root.join("native-calls");
+    let run = || {
+        let output = f
+            .command()
+            .env("REAL_CARGO", env!("CARGO"))
+            .env("NATIVE_CALLS", &native_calls)
+            .env("BUILD_WRAPPER_CACHE_DEBUG", "1")
+            .env("WAYLAND_DISPLAY", "test-wayland")
+            .env("TMUX", "test-socket,1,1")
+            .env("CLIP_FILE", f.root.join("clipboard"))
+            .args(["--update", "--install", "--cb", "--mux-system", "tmux"])
+            .output()
+            .unwrap();
+        let diagnostics = String::from_utf8_lossy(&output.stderr).into_owned();
+        (report(output, true), diagnostics)
+    };
+    let (first, diagnostics) = run();
+    assert_executed(first);
+    assert!(f.receipt().is_file(), "{diagnostics}");
+    assert!(
+        f.root
+            .join("shared-target/release/cache-native-only")
+            .is_file()
+    );
+    assert!(f.calls().contains("filtered"));
+    let calls = fs::read_to_string(&native_calls).unwrap();
+    let (second, diagnostics) = run();
+    assert_eq!(
+        status(&second, Stage::Build),
+        StageStatus::UpToDate,
+        "{diagnostics}"
+    );
+    assert_eq!(status(&second, Stage::Test), StageStatus::UpToDate);
+    assert_eq!(status(&second, Stage::Install), StageStatus::UpToDate);
+    assert_eq!(fs::read_to_string(&native_calls).unwrap(), calls);
+    assert_eq!(
+        fs::read_to_string(f.root.join("clipboard")).unwrap(),
+        "pane output\n"
+    );
+}
+
+#[test]
+fn large_unsampled_source_edit_still_invalidates_cache_via_metadata() {
+    use std::io::{Seek, SeekFrom, Write};
+    let f = Fixture::new();
+    f.file("Makefile", "all:\n");
+    f.tool(
+        "make",
+        "echo make >> \"$CALLS\"; mkdir -p build; echo artifact > build/artifact",
+    );
+    let source = f.project.join("large-input.dat");
+    fs::write(&source, vec![0; 128 * 1024]).unwrap();
+    let original = build_wrapper::hash::sampled_file_hash(&source).unwrap();
+    assert_executed(f.run(&[]));
+    assert_hit(&f, &[], false);
+    let mut file = fs::OpenOptions::new().write(true).open(&source).unwrap();
+    file.seek(SeekFrom::Start(4096)).unwrap();
+    file.write_all(&[1]).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(12345))
+        .unwrap();
+    drop(file);
+    assert_eq!(
+        build_wrapper::hash::sampled_file_hash(&source).unwrap(),
+        original
+    );
+    assert_executed(f.run(&[]));
+    assert_hit(&f, &[], false);
+}
+
+#[test]
+fn cargo_workspace_only_scans_selected_dependency_graph() {
+    let f = Fixture::new();
+    fs::write(
+        f.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['project','used','unrelated']\nresolver='3'\n",
+    )
+    .unwrap();
+    for name in ["used", "unrelated"] {
+        let path = f.root.join(name);
+        fs::create_dir_all(path.join("src")).unwrap();
+        fs::write(
+            path.join("Cargo.toml"),
+            format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n"),
+        )
+        .unwrap();
+        fs::write(path.join("src/lib.rs"), "pub fn value() -> u32 { 1 }\n").unwrap();
+    }
+    f.file("Cargo.toml", "[package]\nname='workspace-probe'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nused={path='../used'}\n");
+    f.file(
+        "src/main.rs",
+        "fn main() { println!(\"{}\", used::value()); }\n",
+    );
+    assert_executed(f.run(&[]));
+    // First build can create the workspace lockfile.
+    if !f.receipt().exists() {
+        assert_executed(f.run(&[]));
+    }
+    assert_hit(&f, &[], false);
+    fs::write(
+        f.root.join("unrelated/src/lib.rs"),
+        "pub fn value() -> u32 { 2 }\n",
+    )
+    .unwrap();
+    let output = f
+        .command()
+        .env("BUILD_WRAPPER_CACHE_DEBUG", "1")
+        .output()
+        .unwrap();
+    let diagnostics = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        diagnostics.contains("Cargo dependencies: 2/3 packages"),
+        "{diagnostics}"
+    );
+    assert_eq!(
+        status(&report(output, true), Stage::Build),
+        StageStatus::UpToDate
+    );
+    fs::write(
+        f.root.join("used/src/lib.rs"),
+        "pub fn value() -> u32 { 3 }\n",
+    )
+    .unwrap();
+    assert_executed(f.run(&[]));
+    assert_hit(&f, &[], false);
+}
+
+#[test]
+fn persists_sample_memo_and_displays_backend_phase_timings() {
+    let f = Fixture::new();
+    f.file("Makefile", "all:\n");
+    f.file("input.txt", "source");
+    f.tool(
+        "make",
+        "echo make >> \"$CALLS\"; mkdir -p build; echo artifact > build/artifact",
+    );
+    // Allow a margin for filesystem clock granularity beyond the two-second
+    // reuse guard. Its exact nanosecond boundary is tested separately.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_executed(f.run(&[]));
+    let memo = f.project.join(".build-wrapper-cache/samples-v1.json");
+    assert!(memo.is_file());
+    let o = f
+        .command()
+        .env("BUILD_WRAPPER_CACHE_DEBUG", "1")
+        .output()
+        .unwrap();
+    let diagnostics = String::from_utf8_lossy(&o.stderr).into_owned();
+    for label in [
+        "Effective environment",
+        "Wrapper identity",
+        "Toolchain and commands",
+        "Sources: 2 files, 0 sampled, 2 reused",
+        "Build outputs: 1 files",
+        "Backend dependency outputs:",
+        "Installation evidence",
+    ] {
+        assert!(diagnostics.contains(label), "{diagnostics}");
+    }
+    assert_eq!(
+        status(&report(o, true), Stage::Build),
+        StageStatus::UpToDate
+    );
+    let source = f.project.join("input.txt");
+    let original_time = fs::metadata(&source).unwrap().modified().unwrap();
+    f.file("input.txt", "edited"); // same size
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_modified(original_time)
+        .unwrap();
+    assert_executed(f.run(&[]));
+    assert_hit(&f, &[], false);
+    fs::write(&memo, "corrupt memo").unwrap();
+    assert_hit(&f, &[], false);
+}

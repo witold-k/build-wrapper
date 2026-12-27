@@ -255,3 +255,211 @@ fn real_pixi_passes_live_streams_if_installed() {
     assert!(contains(&err, ERR));
     assert!(contains(&err, b"Build: Succeeded"));
 }
+
+#[test]
+fn erroronly_discards_stdout_but_preserves_stderr_and_failure() {
+    let project = Project::new();
+    let config = write_commands(
+        &project.0,
+        BuildCommands {
+            build: Some(shell("printf hidden; printf diagnostic >&2; exit 17")),
+            test: Some(shell("touch unexpected-test")),
+            ..Default::default()
+        },
+    );
+    for json in [false, true] {
+        let mut command = cli(&config);
+        command.current_dir(&project.0).arg("--erroronly");
+        if json {
+            command.arg("--json");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(!project.0.join("unexpected-test").exists());
+        if json {
+            let report: build_wrapper::RunReport = serde_json::from_slice(&output.stdout).unwrap();
+            let build = &report.stages[1];
+            assert_eq!(build.exit_code, Some(17));
+            assert_eq!(build.stderr, "diagnostic");
+            assert!(build.stdout.is_empty());
+            assert!(output.stderr.is_empty());
+        } else {
+            assert!(output.stdout.is_empty());
+            assert!(contains(&output.stderr, b"diagnostic"));
+            assert!(contains(&output.stderr, b"Build: Failed"));
+        }
+    }
+}
+
+#[test]
+fn erroronly_supports_configure_only_and_recursive_built_in_profiles() {
+    let project = Project::new();
+    let config = write_commands(
+        &project.0,
+        BuildCommands {
+            setup: Some(shell("printf hidden; printf configure-diagnostic >&2")),
+            ..Default::default()
+        },
+    );
+    for json in [false, true] {
+        let mut command = cli(&config);
+        command
+            .current_dir(&project.0)
+            .args(["--configure", "--erroronly"]);
+        if json {
+            command.arg("--json");
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        if json {
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["stdout"], "");
+            assert_eq!(report["stderr"], "configure-diagnostic");
+        } else {
+            assert!(output.stdout.is_empty());
+            assert!(contains(&output.stderr, b"configure-diagnostic"));
+        }
+    }
+    fs::write(
+        project.0.join("Makefile"),
+        "all:\n\t@printf hidden; printf recursive-diagnostic >&2\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_build-wrapper"))
+        .current_dir(&project.0)
+        .args([
+            "--recursive",
+            "--force",
+            "--erroronly",
+            "--environment",
+            "native",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert!(contains(&output.stderr, b"recursive-diagnostic"));
+}
+
+#[test]
+fn erroronly_keeps_internal_profile_query_stdout_for_decisions() {
+    use build_wrapper::{BltRunner, Stage, StageStatus, process::OutputMode};
+    let project = Project::new();
+    let mut runner = BltRunner::new(
+        &project.0,
+        BuildCommands {
+            build: Some(shell("printf hidden; printf build-diagnostic >&2")),
+            ..Default::default()
+        },
+    );
+    runner.profile_check = Some(shell(
+        "printf '[\"default\"]'; printf profile-diagnostic >&2",
+    ));
+    runner.profile_detect = Some(shell("exit 99"));
+    let report = runner
+        .run_with_output_mode(OutputMode::CaptureErrors, |_| {}, |_| {})
+        .unwrap();
+    assert!(report.succeeded());
+    let profile = report
+        .stages
+        .iter()
+        .find(|s| s.stage == Stage::ProfileCheck)
+        .unwrap();
+    assert!(profile.stdout.is_empty());
+    assert_eq!(profile.stderr, "profile-diagnostic");
+    assert_eq!(report.stages[1].status, StageStatus::Skipped);
+    assert!(report.stages.iter().all(|s| s.stdout.is_empty()));
+}
+
+#[test]
+fn erroronly_filters_version_control_and_clean_commands() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::new();
+    fs::create_dir(project.0.join(".svn")).unwrap();
+    fs::create_dir(project.0.join("bin")).unwrap();
+    let tool = project.0.join("bin/svn");
+    fs::write(
+        &tool,
+        "#!/bin/sh\nprintf hidden; printf update-diagnostic >&2\n",
+    )
+    .unwrap();
+    fs::set_permissions(tool, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(project.0.join("Makefile"), "all:\n\t@mkdir -p build; touch build/artifact; printf hidden; printf build-diagnostic >&2\nclean:\n\t@printf hidden; printf clean-diagnostic >&2\n").unwrap();
+    let path = std::env::join_paths(std::iter::once(project.0.join("bin")).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+    for (args, stage, diagnostic) in [
+        (
+            vec!["--update", "--force"],
+            build_wrapper::Stage::Update,
+            "update-diagnostic",
+        ),
+        (
+            vec!["--clean"],
+            build_wrapper::Stage::Clean,
+            "clean-diagnostic",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_build-wrapper"))
+            .current_dir(&project.0)
+            .env("PATH", &path)
+            .args(["--environment", "native", "--erroronly", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report: build_wrapper::RunReport = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(report.stages.iter().all(|s| s.stdout.is_empty()));
+        assert!(
+            report
+                .stages
+                .iter()
+                .find(|s| s.stage == stage)
+                .unwrap()
+                .stderr
+                .contains(diagnostic)
+        );
+    }
+}
+
+#[test]
+fn progress_timestamps_are_monotonic_and_include_elapsed_stage_time() {
+    let project = Project::new();
+    let config = write_commands(
+        &project.0,
+        BuildCommands {
+            build: Some(shell("sleep 0.15; printf native-output")),
+            ..Default::default()
+        },
+    );
+    let output = cli(&config).current_dir(&project.0).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"native-output");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut previous = 0;
+    let mut build_started = None;
+    let mut build_finished = None;
+    for line in stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("## [BLT] "))
+    {
+        let (timestamp, message) = line.split_once(' ').unwrap();
+        let (seconds, millis) = timestamp.split_once('.').unwrap();
+        assert!(seconds.len() >= 3 && millis.len() == 1, "{timestamp}");
+        assert!(seconds.bytes().all(|b| b.is_ascii_digit()));
+        assert!(millis.bytes().all(|b| b.is_ascii_digit()));
+        let time = seconds.parse::<u64>().unwrap() * 1000 + millis.parse::<u64>().unwrap() * 100;
+        assert!(time >= previous, "{stderr}");
+        previous = time;
+        match message {
+            "Build: Running" => build_started = Some(time),
+            "Build: Succeeded" => build_finished = Some(time),
+            _ => {}
+        }
+    }
+    assert!(
+        build_finished.unwrap() - build_started.unwrap() >= 100,
+        "{stderr}"
+    );
+}

@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Witold Kaminski
 
 use build_wrapper::CommandSpec;
+use build_wrapper::process::OutputMode;
+use build_wrapper::progress;
 use build_wrapper::{
     BltRunner, BuildCommands, BuildConfig, BuildSystem, EnvironmentMode, ExecutionEnvironment,
     MuxSystem, RunReport, SetupMode, Stage, StageResult, StageStatus, VcSystem,
@@ -37,6 +39,10 @@ OPTIONS:
         Update the current working copy before setup/build/lint/test.
         Uses its native VC executable; optional remote overrides the default.
 
+    --latest
+        Fetch all Git remotes, switch to the newest remote branch, then build.
+        Requires clean tracked files; existing branches are fast-forwarded only.
+
     --vc-system SYSTEM
         Override VC detection for --update: git, svn, mercurial, bazaar, pijul.
 
@@ -60,6 +66,14 @@ OPTIONS:
         Use $HOME/.products/<project path relative to HOME>.
         Existing isolated directories are selected automatically.
         Supported for Cargo, CMake and Meson.
+
+    --clean
+        Clean the selected output directory and exit without building.
+        Can be combined with --isolated or --target.
+
+    --mrproper
+        DESTRUCTIVE: clean build outputs and reset the entire Git repository,
+        including ignored/untracked files and recursive submodules.
 
     --target DIR
         Override the build target directory.
@@ -85,6 +99,9 @@ OPTIONS:
     --test-task TASK
         Optional BitBake task to execute after a successful build.
 
+    --force
+        Ignore any successful validation receipt and execute the full pipeline.
+
     --install
         Build, lint and test in release mode, then install on success.
         Supported: Cargo, CMake, Meson, Conan.
@@ -93,14 +110,18 @@ OPTIONS:
         Run setup (including Conan preparation for Meson projects), without building.
         Use --configure -- ARGS... to forward additional setup arguments.
 
+    --erroronly
+        Discard child stdout; keep stderr and stage status. With --json, retain the report.
+
     --json
         Emit a JSON report instead of human-readable output.
         Recursive mode emits one aggregate report.
 
 RECURSIVE MODE:
-    Supports --isolated, --setup, --no-setup, --environment, --pixi-env and --json.
+    Supports --isolated, --force, --setup, --no-setup, --environment, --pixi-env and --json.
     Single-project overrides and --configure are not supported.
-    Skips .products, .git, .lake, .pixi, target, build, node_modules and directory symlinks.
+    Skips .products, .git, .lake, .pixi, target, build, node_modules,
+    .build-wrapper-cache and directory symlinks.
 
 EXAMPLES:
     build-wrapper
@@ -135,6 +156,7 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
     let mut clipboard_only = false;
     let mut clipboard_conflict = false;
     let mut update: Option<Option<String>> = None;
+    let mut latest = false;
     let mut target = None;
     let mut command_file = None;
     let mut setup_mode = SetupMode::Auto;
@@ -146,7 +168,11 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
     let mut test_task = None;
     let mut configure_only = false;
     let mut install = false;
+    let mut force = false;
+    let mut clean = false;
+    let mut mrproper = false;
     let mut json = false;
+    let mut error_only = false;
     let mut recursive = None;
     let mut isolated = false;
     let mut project_explicit = false;
@@ -180,6 +206,7 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
             "-i" | "--isolated" => isolated = true,
             "--system" => system_name = Some(take_value(&mut args, &arg)?),
             "--vc-system" => vc_system_name = Some(take_value(&mut args, &arg)?),
+            "--latest" => latest = true,
             "--update" => {
                 if update.is_some() {
                     return Err("duplicate --update option".into());
@@ -222,17 +249,40 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
             "--configure-arg" => config_args.push(take_value(&mut args, &arg)?),
             "--configure" => configure_only = true,
             "--install" => install = true,
+            "--force" => force = true,
+            "--clean" => clean = true,
+            "--mrproper" => mrproper = true,
             "--" if configure_only => {
                 config_args.extend(args);
                 break;
             }
             "--json" => json = true,
+            "--erroronly" => error_only = true,
             "--help" | "-h" => {
                 print!("{}", usage());
                 return Ok(true);
             }
             _ => return Err(format!("unknown argument: {arg}\n{}", usage())),
         }
+    }
+    let output_mode = OutputMode::from_flags(json, error_only);
+    force |= setup_mode == SetupMode::Always;
+    if (clean || mrproper)
+        && (configure_only
+            || install
+            || force
+            || recursive.is_some()
+            || command_file.is_some()
+            || update.is_some()
+            || latest
+            || setup_mode != SetupMode::Auto
+            || !config_args.is_empty()
+            || test_task.is_some())
+    {
+        return Err("--clean and --mrproper are standalone operations; they cannot be combined with build, configure, update or recursive options".into());
+    }
+    if clean && mrproper {
+        return Err("--mrproper already includes --clean".into());
     }
     if install
         && (configure_only
@@ -249,6 +299,11 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
         && (pixi_env.is_some() || pixi_manifest.is_some())
     {
         return Err("--pixi-env and --pixi-manifest conflict with --environment native".into());
+    }
+    if latest
+        && (update.is_some() || configure_only || recursive.is_some() || vc_system_name.is_some())
+    {
+        return Err("--latest is Git-only and conflicts with --update, --configure, --recursive and --vc-system".into());
     }
     if update.is_none() && vc_system_name.is_some() {
         return Err("--vc-system requires --update".into());
@@ -280,12 +335,12 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
             || !build_targets.is_empty()
             || test_task.is_some()
         {
-            return Err("--recursive supports automatic detection, --isolated, --setup, --environment, --pixi-env and --json only".to_owned());
+            return Err("--recursive supports automatic detection, --isolated, --force, --setup, --environment, --pixi-env, --erroronly and --json only".to_owned());
         }
         return run_recursive(
             &root,
             setup_mode,
-            json,
+            (output_mode, force),
             isolated,
             environment_mode,
             pixi_env.as_deref(),
@@ -316,22 +371,35 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
     // Update before discovering the build system, setup marker or Pixi
     // environment: the pull may change any of those project inputs.
     let mut update_result = None;
-    if let Some(remote) = update {
-        let vc = match vc_system_name.as_deref() {
-            Some(name) => VcSystem::parse(name)
-                .ok_or_else(|| format!("unsupported version control system: {name}"))?,
-            None => VcSystem::detect(&project)
-                .ok_or("cannot detect version control system; use --vc-system with --update")?,
+    if latest || update.is_some() {
+        let result = if latest {
+            if VcSystem::detect(&project) != Some(VcSystem::Git) {
+                return Err("--latest requires a Git working copy".into());
+            }
+            if !json {
+                progress::emit(format_args!("Version control: Git"));
+                progress::emit(format_args!("Latest: Running"));
+            }
+            build_wrapper::git_latest::latest_with_output(&project, output_mode)
+        } else {
+            let remote = update.expect("update or latest requested");
+            let vc = match vc_system_name.as_deref() {
+                Some(name) => VcSystem::parse(name)
+                    .ok_or_else(|| format!("unsupported version control system: {name}"))?,
+                None => VcSystem::detect(&project)
+                    .ok_or("cannot detect version control system; use --vc-system with --update")?,
+            };
+            if !json {
+                progress::emit(format_args!("Version control: {vc:?}"));
+                progress::emit(format_args!("Update: Running"));
+            }
+            vc.update_with_output(&project, remote.as_deref(), output_mode)
         };
-        if !json {
-            eprintln!("## [BLT] Version control: {vc:?}");
-            eprintln!("## [BLT] Update: Running");
-        }
-        let result = vc.update(&project, remote.as_deref(), !json);
         if !json {
             print_stage_result(&result, &project);
         }
         if !result.succeeded() {
+            invalidate_cache(&project);
             let mut report = RunReport {
                 stages: vec![result],
             };
@@ -365,14 +433,143 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
         }
         update_result = Some(result);
     }
+    if clean || mrproper {
+        invalidate_cache(&project);
+        let root = if mrproper {
+            Some(build_wrapper::git_mrproper::repository_root(&project)?)
+        } else {
+            None
+        };
+        let system = system_name
+            .as_deref()
+            .and_then(BuildSystem::parse)
+            .or_else(|| BuildSystem::detect(&project));
+        if system.is_none()
+            && (!mrproper || target.is_some() || isolated || !build_targets.is_empty())
+        {
+            return Err("cannot detect build system; use --system".into());
+        }
+        if system != Some(BuildSystem::Bitbake) && !build_targets.is_empty() {
+            return Err("--recipe is only supported for BitBake".into());
+        }
+        if build_targets
+            .iter()
+            .any(|recipe| recipe.trim().is_empty() || recipe.starts_with('-'))
+        {
+            return Err("invalid --recipe RECIPE".into());
+        }
+        if target.is_some()
+            && !matches!(
+                system,
+                Some(
+                    BuildSystem::Cargo
+                        | BuildSystem::Cmake
+                        | BuildSystem::Meson
+                        | BuildSystem::Conan
+                )
+            )
+        {
+            return Err(format!(
+                "--target cannot relocate {system:?} outputs for cleaning"
+            ));
+        }
+        if isolated
+            && !matches!(
+                system,
+                Some(BuildSystem::Cargo | BuildSystem::Cmake | BuildSystem::Meson)
+            )
+        {
+            return Err(format!(
+                "isolated build directory is not supported for {system:?}"
+            ));
+        }
+        let explicit_output = target.is_some() || isolated;
+        let result = (|| -> Result<Option<StageResult>, String> {
+            let Some(system) = system else {
+                return Ok(None);
+            };
+            // Source cleanup must also work in BitBake trees without a
+            // selected recipe: Git handles ignored/untracked local outputs.
+            if mrproper && system == BuildSystem::Bitbake && build_targets.is_empty() {
+                return Ok(None);
+            }
+            let environment = resolve_environment(
+                &project,
+                environment_mode,
+                pixi_env.as_deref(),
+                pixi_manifest.as_deref(),
+            )?;
+            let target = select_target(&project, system, target, isolated, &environment)?;
+            if !json {
+                progress::emit(format_args!("Build system: {system:?}"));
+                progress::emit(format_args!("Environment: {environment}"));
+            }
+            build_wrapper::clean::clean_with_output(
+                system,
+                &project,
+                &target,
+                &build_targets,
+                &environment,
+                output_mode,
+            )
+            .map(Some)
+        })();
+        let mut stages = Vec::new();
+        match result {
+            Ok(Some(result)) => stages.push(result),
+            Ok(None) => {}
+            Err(error) if mrproper && !explicit_output => stages.push(StageResult {
+                stage: Stage::Clean,
+                status: StageStatus::Failed,
+                command: None,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 0,
+                error: Some(error),
+            }),
+            Err(error) => return Err(error),
+        }
+        if !json {
+            for stage in &stages {
+                print_stage_result(stage, &project);
+            }
+        }
+        // --mrproper explicitly requests source reset even if a backend
+        // is missing or its clean command fails. Retain the failed stage.
+        if let Some(root) = root {
+            if !json {
+                progress::emit(format_args!("Mrproper: Running"));
+            }
+            let stage = build_wrapper::git_mrproper::mrproper_with_output(&root, output_mode);
+            if !json {
+                print_stage_result(&stage, &root);
+            }
+            stages.push(stage);
+            // A tracked or restored cache receipt must not survive mrproper.
+            invalidate_cache(&project);
+        }
+        let report = RunReport { stages };
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+        }
+        return Ok(report.succeeded());
+    }
     let environment = resolve_environment(
         &project,
         environment_mode,
         pixi_env.as_deref(),
         pixi_manifest.as_deref(),
     )?;
+    if configure_only || command_file.is_some() {
+        invalidate_cache(&project);
+    }
     let mut setup_marker = None;
     let mut detected_system = None;
+    let mut cache_target = None;
     let mut prepare_command = None;
     let mut install_command = None;
     let mut bootstrap = None;
@@ -407,6 +604,7 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
         if release_target {
             target = target.join("install-release");
         }
+        cache_target = Some(target.clone());
         setup_marker = system.setup_marker(&project, &target);
         let mut config = BuildConfig::new(&project, target);
         config.setup_args = config_args;
@@ -457,10 +655,10 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
     let staged_configure = configure_only && prepare_command.is_some();
     if !json && (!configure_only || staged_configure) {
         match detected_system {
-            Some(system) => eprintln!("## [BLT] Build system: {system:?}"),
-            None => eprintln!("## [BLT] Build system: Custom"),
+            Some(system) => progress::emit(format_args!("Build system: {system:?}")),
+            None => progress::emit(format_args!("Build system: Custom")),
         }
-        eprintln!("## [BLT] Environment: {environment}");
+        progress::emit(format_args!("Environment: {environment}"));
     }
     if configure_only && !staged_configure {
         let setup = commands
@@ -475,12 +673,11 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
                 project.display()
             )
         };
+        let output = build_wrapper::process::execute_with_output(setup, &project, output_mode)
+            .map_err(launch_error)?;
         if !json {
-            let status =
-                build_wrapper::process::execute_inherited(setup, &project).map_err(launch_error)?;
-            return Ok(status.success());
+            return Ok(output.status.success());
         }
-        let output = build_wrapper::process::execute(setup, &project).map_err(launch_error)?;
         let report = serde_json::json!({
             "command": setup,
             "exit_code": output.status.code(),
@@ -503,7 +700,15 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
     }
     runner.setup_mode = setup_mode;
     runner.setup_marker = setup_marker;
-    let mut report = run_pipeline(&runner, &project, json).map_err(|e| e.to_string())?;
+    let mut report = if !configure_only {
+        if let (Some(system), Some(target)) = (detected_system, cache_target.as_deref()) {
+            run_cached_pipeline(&runner, system, target, &environment, output_mode, force)?
+        } else {
+            run_pipeline(&runner, &project, output_mode).map_err(|e| e.to_string())?
+        }
+    } else {
+        run_pipeline(&runner, &project, output_mode).map_err(|e| e.to_string())?
+    };
     if let Some(result) = update_result {
         report.stages.insert(0, result);
     }
@@ -516,23 +721,133 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
     Ok(report.succeeded())
 }
 
-fn run_pipeline(
-    runner: &BltRunner,
-    project: &Path,
-    json: bool,
-) -> Result<build_wrapper::RunReport, build_wrapper::BuildError> {
-    if json {
-        runner.run()
-    } else {
-        runner.run_live_with_observers(
-            |stage| eprintln!("## [BLT] {stage:?}: Running"),
-            |result| print_stage_result(result, project),
-        )
+fn invalidate_cache(project: &Path) {
+    if let Err(err) = build_wrapper::cache::invalidate(project) {
+        progress::emit(format_args!("Cannot invalidate validation cache: {err}"));
     }
 }
 
+fn run_cached_pipeline(
+    runner: &BltRunner,
+    system: BuildSystem,
+    target: &Path,
+    environment: &ExecutionEnvironment,
+    output_mode: OutputMode,
+    force: bool,
+) -> Result<RunReport, String> {
+    let json = !output_mode.is_live();
+    let diagnostics = !json || std::env::var_os("BUILD_WRAPPER_CACHE_DEBUG").is_some();
+    let started = std::time::Instant::now();
+    if diagnostics {
+        progress::emit(format_args!("Cache: Opening validation state"));
+    }
+    let cache =
+        match build_wrapper::cache::ValidationCache::new(runner, system, target, environment) {
+            Ok(cache) => cache.with_diagnostics(diagnostics),
+            Err(err) => {
+                if diagnostics {
+                    progress::emit(format_args!("Cache unavailable: {err}"));
+                }
+                invalidate_cache(&runner.project_dir);
+                return run_pipeline(runner, &runner.project_dir, output_mode)
+                    .map_err(|err| err.to_string());
+            }
+        };
+    let mut before = None;
+    if force {
+        if diagnostics {
+            progress::emit(format_args!("Cache bypassed: --force"));
+        }
+    } else {
+        if diagnostics {
+            progress::emit(format_args!("Cache: Checking validation fingerprint"));
+        }
+        let (lookup, input) = cache.check();
+        before = input;
+        match lookup {
+            Ok(report) => {
+                if diagnostics {
+                    progress::emit(format_args!(
+                        "Cache hit ({} ms)",
+                        started.elapsed().as_millis()
+                    ));
+                }
+                if !json {
+                    for stage in &report.stages {
+                        print_stage_result(stage, &runner.project_dir);
+                    }
+                }
+                return Ok(report);
+            }
+            Err(err) if diagnostics => progress::emit(format_args!(
+                "Cache miss: {err} ({} ms)",
+                started.elapsed().as_millis()
+            )),
+            Err(_) => {}
+        }
+    }
+    cache
+        .clear()
+        .map_err(|err| format!("cannot invalidate validation receipt: {err}"))?;
+    let before = match before {
+        Some(input) => Ok(input),
+        None => {
+            if diagnostics {
+                progress::emit(format_args!("Cache: Fingerprinting build inputs"));
+            }
+            cache.input_before()
+        }
+    };
+    if let Err(err) = &before
+        && diagnostics
+    {
+        progress::emit(format_args!("Cache input unavailable: {err}"));
+    }
+    let report =
+        run_pipeline(runner, &runner.project_dir, output_mode).map_err(|err| err.to_string())?;
+    if report.succeeded()
+        && let Ok(before) = before
+    {
+        if diagnostics {
+            progress::emit(format_args!("Cache: Fingerprinting validated outputs"));
+        }
+        match cache.save(Some(&before), &report) {
+            Ok(()) if diagnostics => progress::emit(format_args!("Validation receipt saved")),
+            Err(err) if diagnostics => {
+                progress::emit(format_args!("Validation receipt not saved: {err}"))
+            }
+            _ => {}
+        }
+    }
+    Ok(report)
+}
+
+fn run_pipeline(
+    runner: &BltRunner,
+    project: &Path,
+    mode: OutputMode,
+) -> Result<build_wrapper::RunReport, build_wrapper::BuildError> {
+    runner.run_with_output_mode(
+        mode,
+        |stage| {
+            if mode.is_live() {
+                progress::emit(format_args!("{stage:?}: Running"));
+            }
+        },
+        |result| {
+            if mode.is_live() {
+                print_stage_result(result, project);
+            }
+        },
+    )
+}
+
 fn print_stage_result(result: &build_wrapper::StageResult, project: &Path) {
-    eprintln!("## [BLT] {:?}: {:?}", result.stage, result.status);
+    if result.status == StageStatus::UpToDate {
+        progress::emit(format_args!("{:?}: Up to date", result.stage));
+    } else {
+        progress::emit(format_args!("{:?}: {:?}", result.stage, result.status));
+    }
     if let Some(err) = &result.error {
         eprintln!("process error: {err}");
     }
@@ -815,6 +1130,7 @@ fn discover(root: &Path) -> Result<Vec<(PathBuf, BuildSystem)>, String> {
                         | "target"
                         | "build"
                         | "node_modules"
+                        | ".build-wrapper-cache"
                 )
             ) {
                 continue;
@@ -829,12 +1145,14 @@ fn discover(root: &Path) -> Result<Vec<(PathBuf, BuildSystem)>, String> {
 fn run_recursive(
     root: &Path,
     setup_mode: SetupMode,
-    json: bool,
+    mode: (OutputMode, bool),
     isolated: bool,
     environment_mode: EnvironmentMode,
     pixi_env: Option<&str>,
     pixi_manifest: Option<&Path>,
 ) -> Result<bool, String> {
+    let (output_mode, force) = mode;
+    let json = !output_mode.is_live();
     let projects = discover(root)?;
     if projects.is_empty() {
         return Err(format!("no buildable projects found in {}", root.display()));
@@ -855,7 +1173,7 @@ fn run_recursive(
         let prepared = resolve_environment(&project, environment_mode, pixi_env, pixi_manifest)
             .and_then(|environment| {
                 if !json {
-                    eprintln!("## [BLT] Environment: {environment}");
+                    progress::emit(format_args!("Environment: {environment}"));
                 }
                 let target = select_target(&project, system, None, isolated, &environment)?;
                 let mut commands = system.commands(&project, &target);
@@ -878,9 +1196,9 @@ fn run_recursive(
                 } else {
                     None
                 };
-                Ok((target, commands, prepare, bootstrap))
+                Ok((target, commands, prepare, bootstrap, environment))
             });
-        let (target, commands, prepare, bootstrap) = match prepared {
+        let (target, commands, prepare, bootstrap, environment) = match prepared {
             Ok(prepared) => prepared,
             Err(err) => {
                 failed += 1;
@@ -899,7 +1217,7 @@ fn run_recursive(
         }
         runner.setup_mode = setup_mode;
         runner.setup_marker = system.setup_marker(&project, &target);
-        match run_pipeline(&runner, &project, json) {
+        match run_cached_pipeline(&runner, system, &target, &environment, output_mode, force) {
             Ok(report) => {
                 let success = report.succeeded();
                 if !success {
@@ -938,6 +1256,7 @@ fn run_recursive(
 }
 
 fn main() {
+    progress::init();
     let mut clipboard = None;
     let mut code = match run(&mut clipboard) {
         Ok(true) => 0,

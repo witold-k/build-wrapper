@@ -8,6 +8,7 @@ A deterministic **configure → build → lint → test** framework for Rust pro
 
 - Detects **BitBake, Cargo, Conan 2, CMake, Meson, Maven, Just, Make and Lean 4 (Lake)** projects.
 - Runs optional setup/configuration, required build, optional lint and optional tests.
+- Reuses successful built-in CLI validation and installation when fingerprints match; supports `--force`, `--clean`, `--mrproper`, and `--latest`.
 - Supports release validation followed by installation for Cargo, CMake, Meson and Conan.
 - Automatically runs commands inside a Pixi workspace when detected, independently of the build system.
 - Stops at the first failed stage; records skipped and unexecuted stages.
@@ -51,8 +52,34 @@ build-wrapper --project /path/to/lean-project --system lean
 In normal CLI mode, child processes inherit stdin, stdout and stderr directly.
 Output is visible as the tool emits it, without buffering, reformatting or
 replaying by the wrapper. Wrapper progress and status messages go to stderr,
-so stdout contains only the tools' stdout. This also applies to configure-only
+so stdout contains only the tools' stdout. Every `## [BLT]` message carries
+a monotonic elapsed timestamp measured from invocation start, for example:
+
+```text
+## [BLT] 000.0 Build system: Cargo
+## [BLT] 000.0 Environment: Native
+## [BLT] 002.4 Build: Running
+## [BLT] 002.6 Build: Succeeded
+```
+
+The format has at least three zero-padded seconds digits and one
+fractional digit (100 ms resolution, e.g. `1000.0` after 999 seconds). Native subprocess
+output remains unchanged. This also applies to configure-only
 and recursive execution. Tools may still implement their own buffering.
+
+Use `--erroronly` to discard subprocess stdout while streaming stderr and
+wrapper stage/status messages. This is useful for agent workflows that only
+need diagnostics; errors written to stdout by native tools are also discarded.
+Use `--force` to rerun previously validated stages when needed.
+
+```sh
+anyb --force --erroronly
+anyb --force --erroronly --json
+```
+
+With `--json`, the structured JSON report is still emitted to stdout, but
+child stdout fields are empty. Internal metadata queries retain their stdout
+for parsing, and `--cb` still copies the entire multiplexer scrollback.
 
 Request structured output (captured stdout/stderr, no live tool output):
 
@@ -67,6 +94,197 @@ PREPARE (optional) → SETUP (optional) → BUILD (required) → LINT (optional)
 ```
 
 A failure stops subsequent stages. Missing optional commands are reported as `skipped`; stages not reached because of a failure are `not_run`.
+
+## Incremental validation and installation
+
+The CLI reuses the last successful validation for an unchanged built-in
+pipeline. This is separate from the backend's own incremental compilation:
+Cargo, for example, can reuse object files but would otherwise run every test
+and reinstall on every invocation.
+
+```sh
+anyb --install                 # validate and install
+anyb --install                 # reuse the successful validation if still current
+anyb --update --install --cb    # update, then validate/install only if stale
+anyb --latest --install         # select the latest branch, then validate/install
+anyb --force --install          # run every configured stage regardless of receipt
+anyb -r --force                # force validation of every discovered project
+anyb --clean -i                # invalidate validation and remove isolated output
+```
+
+A hit reports the previously executed stages as `Up to date` in live mode or
+`"up_to_date"` in JSON. Optional stages that were skipped remain skipped; a
+cache hit does not replay old stdout/stderr. Version-control operations still
+run every time they are requested. Configure-only operations and explicitly
+forced setup (`--setup always`) always execute.
+
+### What the receipt verifies
+
+Each source project stores one last-successful receipt in
+`.build-wrapper-cache/state.json`. Add `.build-wrapper-cache/` to the project's
+ignore list; the wrapper does not edit the project's Git configuration or
+ignore rules. The receipt contains SHA-256 digests and stage statuses, not
+source content, raw environment variables or captured command output.
+
+Content fingerprints use a bounded sampled SHA-256 hash (`hash.rs`): the file
+length and the hashes of its first, middle and last 1 KiB. Files of at most
+3 KiB are hashed completely. Metadata (size, timestamps and Unix change
+metadata) is also checked; edits outside the sample regions are not guaranteed
+to be detected if metadata remains unchanged. This is a freshness heuristic,
+not a full-file integrity hash. The running wrapper executable retains a full
+content digest once per invocation for reliable self-install identity. Output
+and dependency inventories that previously used metadata-only checks still
+do so. On Unix, a per-project sample memo in
+`.build-wrapper-cache/samples-v1.json` reuses sampled content digests when
+current file identity, permissions, size, modification and change timestamps
+match. Very recent files are always reread; other platforms read samples as
+before. A missing or corrupt memo is ignored. This optimization applies to
+all backends, including installed artifacts. The memo contains paths, stamps
+and digests, not file contents.
+
+- Project source files (including uncommitted and ignored inputs), Git state
+  and recursive submodule revisions; known workspace configuration and
+  lockfiles. Cargo's offline metadata also resolves local path dependencies.
+  Its dependency scan is restricted to the current package (or default
+  workspace members) and the resolved transitive dependencies; missing graph
+  information falls back to all packages. Shared repository source trees,
+  workspace configuration and the workspace lockfile remain conservative
+  inputs. If foreign-platform dependencies are unavailable offline, it retries
+  with the compiler host and configured target triples.
+- The selected backend, target directory, full resolved pipeline and options,
+  execution environment, wrapper binary identity, tool executable metadata,
+  and selected Rustup/Elan toolchain versions.
+- The output inventory (file paths, size, permissions and modification/change
+  timestamps), plus the local dependency-cache inventory for Maven and
+  Conan-driven builds.
+- On installation: Cargo's matching path-package registry entry and installed
+  binaries, CMake's installation manifest, Meson's installation log or
+  Conan's local package-store inventory.
+
+Receipts are written atomically after successful execution, only when source
+and configuration fingerprints remain stable before and after the pipeline.
+A forced or stale run removes the old receipt before execution. Failure,
+missing output/installation evidence, changed inputs, a corrupt receipt or
+an unreadable fingerprint is a cache miss. Normal CLI output reports cache
+misses, unavailable input probes and receipt-save failures. Each cache scan
+reports separate timings for environment, wrapper identity, toolchain,
+Git state, Cargo metadata and dependency discovery (Cargo only), configuration,
+source files (including sampled/reused counts), build outputs, backend
+dependency stores and installation evidence. Conan's package store is
+scanned only once per snapshot, even with installation enabled.
+Output inventories remain conservative: unrelated artifacts in a shared
+target directory can trigger a cache miss. Prefer a per-project output
+directory (for example `-i` for Cargo, CMake or Meson) to avoid this cost.
+Set
+`BUILD_WRAPPER_CACHE_DEBUG=1` to also see these diagnostics in JSON mode
+(on stderr, leaving JSON stdout unchanged). Initial configuration or dependency
+lockfile creation can require one additional validation before a receipt is
+reusable. `--clean`, `--mrproper`, custom commands and configure-only runs
+invalidate the affected project's receipt. `--force` executes the pipeline and
+can replace its receipt with a new successful result. Native incremental
+compilation remains enabled; `--force` is not a full clean rebuild.
+
+### Backend coverage
+
+| Backend | Output evidence | Installation evidence |
+| --- | --- | --- |
+| Cargo | Resolved target directory | Matching local-package record and binaries |
+| CMake | Selected build directory | Installed files from `install_manifest.txt` |
+| Meson | Selected build directory | Installed files from `meson-logs/install-log.txt` |
+| Conan | Selected output folder and local package inventory | Local Conan package store |
+| Maven | Conventional/selected output directory and local repository inventory | Not supported |
+| Make / Just | Conventional/selected output directory | Not supported |
+| Lake | `.lake/build` | Not supported |
+| BitBake | Initialized build's `TMPDIR` (default `tmp`) and literal layer paths | Not supported |
+
+The receipt is a local freshness optimization, not a hermetic build system.
+A backend with no identifiable nonempty output directory, dynamic or
+unreadable inputs, or an installation that cannot be located executes normally.
+Custom JSON command profiles and direct library `BltRunner` calls remain
+uncached because their output contracts are unknown. Remote dependency updates,
+arbitrary build-script inputs outside the known roots, external services,
+system libraries and test fixtures controlled by external processes cannot
+be exhaustively observed. Use `--force` after such changes or for an independent
+validation. Concurrent source changes, clean operations or native builds
+outside build-wrapper are not coordinated by the receipt lock.
+
+## Clean build outputs
+
+```sh
+anyb --clean
+anyb --clean -i
+anyb --clean --target build-debug
+```
+
+`--clean` is a clean-only operation (no configure, build, lint or test).
+It uses the same output selection as a normal build: explicit target, existing
+or requested isolated directory, then the backend default. Cargo's configured
+target (including workspace, environment and Cargo settings) is resolved through
+`cargo metadata` in the selected native/Pixi environment. Only that selected
+directory is removed; other outputs are left alone. After removing an isolated
+directory, pass `-i` again on the next build to recreate it.
+
+The selected output directory is removed first whenever the native clean does not
+require that directory. Native clean runs in the same execution environment as a build:
+
+| Backend | Clean action |
+| --- | --- |
+| Cargo | `cargo clean --target-dir <selected target>` |
+| CMake | `cmake --build <target> --target clean` if configured |
+| Meson | `meson compile -C <target> --clean` if configured |
+| Conan | Remove the output folder (including release outputs below it); clean configured nested Meson build first, if present; never purge the Conan cache |
+| Make / Just | `make clean` / `just clean` (project must provide the target/recipe) |
+| Maven / Lake | `mvn clean` / `lake clean` |
+| BitBake | `bitbake -c clean <recipe>...` only; requires `--recipe` and preserves the initialized build directory and its configuration |
+
+Configured CMake, Meson and Conan-driven Meson builds are the exception:
+their native clean needs the existing configuration, so the wrapper runs it
+before deleting the directory. A native clean failure is reported even if
+the directory was already removed. If a configured clean fails, ordinary
+`--clean` preserves its directory. The wrapper rejects source roots,
+protected directories, directories containing Git-tracked files, symlinked
+output paths and paths containing `..`. Native tools and project-defined
+clean recipes can execute project code and control their own output locations.
+
+`--target` is supported for Cargo, CMake, Meson and Conan; `-i` remains
+supported for Cargo, CMake and Meson. `--clean` supports `--json` (one
+`clean` stage), Pixi/native environment selection, and `--cb`. It cannot
+be combined with `--install`, `--configure`, `--recursive`, `--update`,
+`--latest`, `--mrproper` or custom command profiles.
+
+## Restore a pristine checkout (destructive)
+
+```sh
+anyb --mrproper
+anyb --mrproper -i
+anyb --mrproper --target build-debug
+```
+
+**Warning: this permanently discards uncommitted changes, untracked and
+ignored files, including local environments and build artifacts.**
+`--mrproper` includes the selected backend's `--clean` operation, then cleans
+the entire containing Git working copy (even when `--project` names a
+subdirectory). It does not change branches or reset to a remote commit:
+
+1. Reset tracked files and the index to the current HEAD using `git reset --hard HEAD`.
+2. Run `git clean -xdf` to remove untracked and ignored files and directories.
+3. Reset and clean initialized submodules recursively.
+4. Force-deinitialize all submodules, clean again, and reinitialize recursively
+   using their recorded commits (`git submodule update --init --recursive --checkout --force`).
+
+Unrelated nested Git repositories are deliberately preserved (one force flag
+on `git clean`, not two). Reinitialization may need network access and can
+fail if required submodule commits cannot be retrieved. No global tool caches
+or Git history are purged.
+
+The operation works without a recognized build system and supports all built-in
+backends. For BitBake without an explicit recipe, the Git cleanup removes
+untracked/ignored outputs inside the repository rather than running a recipe
+clean. The source reset proceeds even if backend cleaning fails, but the
+overall command reports failure. Invalid explicit output selections are rejected
+before source reset. JSON includes a `clean` stage where applicable
+and a `mrproper` stage. This switch is Git-only and clean-only, with the same
+option restrictions as `--clean`.
 
 ## Release build and installation
 
@@ -189,6 +407,39 @@ explicitly.
 for `mercurial` and `bazaar`). At the same directory depth, detection prefers
 Git, SVN, Mercurial, Bazaar, then Pijul. `--update` is not combined with
 `--configure` or `--recursive`: it runs the single-project full pipeline.
+
+## Build the latest remote branch
+
+```sh
+anyb --latest
+anyb --latest -i
+anyb --latest --install
+```
+
+`--latest` uses host Git to fetch every configured remote, explicitly retrieving
+all branch heads and pruning deleted remote-tracking branches, even with a
+narrow fetch refspec or `skipFetchAll`. It neither fetches nor prunes tags.
+Once every fetch succeeds, it selects the remote branch whose tip commit has
+the newest **committer timestamp**. Already-up-to-date branches participate;
+this does not mean only refs changed by the latest fetch. Symbolic remote HEAD
+aliases are ignored. Ties prefer the current upstream, then current branch
+name, then `origin`, then lexical full ref order.
+
+The selected branch is checked out locally and fast-forwarded to the selected
+commit when necessary. New branches receive tracking configuration. When a
+same-named local branch tracks a different remote, a separate local branch
+`latest/<remote>/<branch>` preserves the existing tracking branch. An existing
+local branch that is ahead of or diverged from its selected remote is rejected
+instead of reset or rebased. Tracked changes and detached HEAD also prevent
+automatic switching; unrelated untracked files can remain, but Git will not
+overwrite conflicting untracked or ignored files.
+
+The wrapper reports the selected remote branch, checked-out local branch and
+full commit ID. No build runs after a failed fetch, switch or fast-forward.
+After success, normal build detection and Pixi resolution run on the checked-out
+branch. JSON includes a `latest` stage before the usual pipeline.
+`--latest` is Git-only and cannot be combined with `--update`, `--vc-system`,
+`--clean`, `--mrproper`, `--configure` or `--recursive`.
 
 ## Build-system support
 
@@ -500,9 +751,10 @@ The `--` separates wrapper options from the underlying build-system arguments. `
 build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
               [--commands FILE.json] [--setup auto|always|never]
               [--environment auto|native|pixi] [--pixi-env NAME] [--pixi-manifest FILE]
-              [--update [REMOTE]] [--vc-system SYSTEM]
-              [--cb [--mux-system SYSTEM]]
+              [--update [REMOTE] | --latest] [--vc-system SYSTEM]
+              [--cb [--mux-system SYSTEM]] [--clean | --mrproper]
               [--configure-arg ARG] [--configure -- ARGS...]
+              [--install] [--force] [-i | --isolated] [-r | --recursive [DIR]]
               [--no-setup] [--recipe RECIPE] [--test-task TASK] [--json]
 ```
 
@@ -511,6 +763,7 @@ build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
 | `--project DIR` | Project root; defaults to `.` |
 | `--system SYSTEM` | Select `bitbake`, `cargo`, `conan`, `cmake`, `meson`, `maven`, `just`, `make`, `lake` or `lean` |
 | `--update [REMOTE]` | Update the repository before build/lint/test, optionally overriding the remote |
+| `--latest` | Fetch all Git remotes, switch to the branch with the newest tip commit, then build |
 | `--cb` | Copy pane and scrollback after execution, or copy only when used alone |
 | `--mux-system SYSTEM` | Override multiplexer detection for `--cb` (tmux, zellij, rmux, psmux) |
 | `--vc-system SYSTEM` | Override VC detection for `--update` |
@@ -518,6 +771,12 @@ build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
 | `--pixi-env NAME` | Select a named Pixi environment (requires a Pixi manifest) |
 | `--pixi-manifest FILE` | Use a specific Pixi manifest, including one outside the project tree |
 | `--target DIR` | Override the build/output directory |
+| `-i`, `--isolated` | Select a mirrored external build directory (Cargo, CMake, Meson) |
+| `-r [DIR]`, `--recursive [DIR]` | Discover and build projects sequentially |
+| `--install` | Validate a release build and install on success (Cargo, CMake, Meson, Conan) |
+| `--force` | Bypass the validation receipt and execute the full requested pipeline |
+| `--clean` | Remove the selected output directory and run native clean without building |
+| `--mrproper` | Destructively clean outputs and reset the entire Git source tree including submodules |
 | `--recipe RECIPE` | BitBake recipe or image (repeatable) |
 | `--test-task TASK` | Optional BitBake test task |
 | `--setup MODE` | `auto` (CLI default), `always` or `never` |
@@ -525,6 +784,7 @@ build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
 | `--configure-arg ARG` | Append one setup argument; repeat as needed |
 | `--configure` | Run setup only; use `-- ARGS...` for passthrough |
 | `--commands FILE.json` | Replace the detected command profile with JSON |
+| `--erroronly` | Suppress subprocess stdout; retain stderr and stage status (also with `--json`) |
 | `--json` | Emit machine-readable results |
 | `--help`, `-h` | Display usage |
 
@@ -563,6 +823,61 @@ build-wrapper --project . --commands commands.json --configure
 `build` is required for a normal BLT run; `setup`, `lint` and `test` are optional. With a custom profile, automatic setup has no configuration marker and therefore executes the configured setup command when present. `--system` and `--target` do not affect custom command profiles.
 
 Commands are executed directly as `program` plus `args`. The process inherits the caller's environment; `env` overrides individual variables on the launched process. When Pixi is selected, Pixi then activates its workspace environment. The wrapper does not invoke an implicit shell.
+
+## Architecture
+
+The CLI is orchestration; build-system profiles, execution-environment
+resolution, process execution and validation remain independent. Native
+commands are passed as executable plus argument vectors.
+
+```text
+CLI / recursive discovery                      main.rs
+          |
+          +--> Git / VC update or latest       vc_system.rs, git_latest.rs
+          |    (host executable, before discovery)
+          v
+Build-system detection + target resolution    build_system.rs
+          |
+          v
+Pixi/native wrapping + release/prepare plan    environment.rs, command.rs
+          |
+          +--> validation receipt lookup       cache.rs
+          |          | hit
+          |          +------> UpToDate report
+          | miss / --force
+          v
+BltRunner: profile / prepare / setup / build / lint / test / install
+          |                                    blt.rs
+          v
+Native subprocess                             process.rs
+          |
+          v
+Structured stage report                       result.rs
+          |
+          +--> successful stable receipt       cache.rs
+          +--> live/JSON reporting & clipboard main.rs, clipboard.rs, mux_system.rs
+
+Independent destructive operations:
+    --clean       clean.rs (backend and guarded output removal)
+    --mrproper    clean.rs + git_mrproper.rs (Git source/submodule cleanup)
+```
+
+| Module | Responsibility |
+| --- | --- |
+| `main.rs` | CLI parsing, target selection, release orchestration, recursive runs and reporting |
+| `build_system.rs` | Detection, native command profiles, target and setup-marker rules |
+| `environment.rs` / `command.rs` | Executable/argument descriptions and Pixi/native environment binding |
+| `blt.rs` | Deterministic, uncached library pipeline; optional stages, fail-fast execution |
+| `cache.rs` | CLI freshness snapshot, per-project lock, atomic successful receipt, conservative invalidation |
+| `hash.rs` | Bounded sampled file fingerprints and SHA-256 aggregation |
+| `process.rs` / `result.rs` | Shell-free execution, live/captured output and stage/result types |
+| `progress.rs` | Monotonic invocation-relative timestamps for wrapper status messages |
+| `vc_system.rs` / `git_latest.rs` | Native VC updates and Git remote branch selection |
+| `clean.rs` / `git_mrproper.rs` | Guarded output removal, native clean and explicit destructive source restore |
+| `mux_system.rs` / `clipboard.rs` | Multiplexer detection, capture and platform clipboard integration |
+
+Direct library use of `BltRunner` deliberately stays independent of persistent
+CLI state, so aiagents and other API consumers decide whether to reuse results.
 
 ## Rust library
 
@@ -712,6 +1027,7 @@ cargo test --test cargo_e2e -- --nocapture
 cargo test --test conan_e2e -- --nocapture
 cargo test --test new_profiles -- --nocapture
 cargo test --test bitbake_e2e -- --nocapture
+cargo test --test cache_e2e -- --nocapture
 ```
 
 Shared fixture helpers are in `tests/common/mod.rs`. Source fixtures (including intentionally broken variants in `broken/` subdirectories) are committed under `tests/fixtures/{cargo,cmake,meson,maven,lake,conan,bitbake}/`; tests do not generate source code. Only working copies and build artifacts are placed under `<cargo target_directory>/build-wrapper-e2e/` for inspection. The directory is resolved through `cargo metadata --no-deps --format-version 1`, honoring workspace and configured external Cargo targets. Nothing is generated in the source checkout or the OS temporary directory. Remove the `build-wrapper-e2e/` subtree of your Cargo target directory to clean up.
@@ -755,7 +1071,7 @@ build-wrapper --recursive /path/to/projects
 build-wrapper -r . --json
 ```
 
-Recursive mode discovers buildable directories (including the root) before execution, using the normal detection precedence. Projects run sequentially in sorted path order with their own resolved default target directories. Directory symlinks and subdirectories named `.git`, `.lake`, `.pixi`, `target`, `build`, and `node_modules` are skipped. Failed projects do not prevent subsequent builds. Exit codes: 0 all successful, 1 any failed, 2 discovery/configuration error (including no projects). JSON mode emits a single aggregate object. Recursive mode supports setup and environment options and JSON, but not single-project overrides or configure-only mode.
+Recursive mode discovers buildable directories (including the root) before execution, using the normal detection precedence. Projects run sequentially in sorted path order with their own resolved default target directories. Directory symlinks and subdirectories named `.git`, `.lake`, `.pixi`, `target`, `build`, `node_modules`, and `.build-wrapper-cache` are skipped. Failed projects do not prevent subsequent builds. Exit codes: 0 all successful, 1 any failed, 2 discovery/configuration error (including no projects). JSON mode emits a single aggregate object. Recursive mode supports setup and environment options, `--force`, `--erroronly` and JSON, but not single-project overrides or configure-only mode.
 
 ## Isolated build directories
 

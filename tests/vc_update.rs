@@ -31,6 +31,26 @@ impl Drop for Project {
     }
 }
 
+#[cfg(unix)]
+fn has_progress(text: &str, message: &str) -> bool {
+    text.lines().any(|line| {
+        let Some((timestamp, body)) = line
+            .strip_prefix("## [BLT] ")
+            .and_then(|line| line.split_once(' '))
+        else {
+            return false;
+        };
+        let Some((seconds, millis)) = timestamp.split_once('.') else {
+            return false;
+        };
+        seconds.len() >= 3
+            && millis.len() == 1
+            && seconds.bytes().all(|b| b.is_ascii_digit())
+            && millis.bytes().all(|b| b.is_ascii_digit())
+            && body == message
+    })
+}
+
 #[test]
 fn detects_all_repository_types_and_uses_nearest_ancestor() {
     for (marker, system, alias) in [
@@ -147,7 +167,10 @@ fn git_updates_current_branch_from_default_and_explicit_remote_then_builds() {
         &["remote", "add", "github", source.to_str().unwrap()],
     );
 
-    git(&checkout, &["branch", "obsolete-default", "origin/obsolete-default"]);
+    git(
+        &checkout,
+        &["branch", "obsolete-default", "origin/obsolete-default"],
+    );
     git(&source, &["branch", "-D", "obsolete-default"]);
 
     // The Makefile did not exist before the update. Discovery must happen
@@ -165,20 +188,22 @@ fn git_updates_current_branch_from_default_and_explicit_remote_then_builds() {
         ["pull", "--prune"]
     );
     assert!(
-        git(&checkout, &["branch", "-r", "--list", "origin/obsolete-default"]).is_empty()
+        git(
+            &checkout,
+            &["branch", "-r", "--list", "origin/obsolete-default"]
+        )
+        .is_empty()
     );
     assert!(!git(&checkout, &["branch", "--list", "obsolete-default"]).is_empty());
     let head = git(&source, &["rev-parse", "HEAD"]);
-    assert!(
-        result.stages[0]
-            .stderr
-            .contains("## [BLT] Branch: feature/update")
-    );
-    assert!(
-        result.stages[0]
-            .stderr
-            .contains(&format!("## [BLT] Commit: {head}"))
-    );
+    assert!(has_progress(
+        &result.stages[0].stderr,
+        "Branch: feature/update"
+    ));
+    assert!(has_progress(
+        &result.stages[0].stderr,
+        &format!("Commit: {head}")
+    ));
     assert_eq!(result.stages[2].stage, Stage::Build);
     assert_eq!(result.stages[2].stdout, "default-updated");
     assert!(result.succeeded());
@@ -187,7 +212,11 @@ fn git_updates_current_branch_from_default_and_explicit_remote_then_builds() {
     git(&checkout, &["fetch", "github"]);
     git(&source, &["branch", "-D", "obsolete-explicit"]);
     assert!(
-        !git(&checkout, &["branch", "-r", "--list", "github/obsolete-explicit"]).is_empty()
+        !git(
+            &checkout,
+            &["branch", "-r", "--list", "github/obsolete-explicit"]
+        )
+        .is_empty()
     );
 
     // The explicit remote's default branch remains main. Only the current
@@ -206,7 +235,11 @@ fn git_updates_current_branch_from_default_and_explicit_remote_then_builds() {
         ["pull", "--prune", "github", "refs/heads/feature/update"]
     );
     assert!(
-        git(&checkout, &["branch", "-r", "--list", "github/obsolete-explicit"]).is_empty()
+        git(
+            &checkout,
+            &["branch", "-r", "--list", "github/obsolete-explicit"]
+        )
+        .is_empty()
     );
     assert_eq!(result.stages[2].stdout, "explicit-updated");
     assert_eq!(
@@ -223,8 +256,8 @@ fn git_updates_current_branch_from_default_and_explicit_remote_then_builds() {
     assert!(output.status.success(), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     let head = git(&checkout, &["rev-parse", "HEAD"]);
-    assert!(stderr.contains("## [BLT] Branch: feature/update"));
-    assert!(stderr.contains(&format!("## [BLT] Commit: {head}")));
+    assert!(has_progress(&stderr, "Branch: feature/update"));
+    assert!(has_progress(&stderr, &format!("Commit: {head}")));
 
     // Pull in a Pixi manifest, then resolve the newly introduced environment.
     // The host Git command itself must not be wrapped in Pixi.
@@ -304,17 +337,15 @@ fn git_updates_current_branch_from_default_and_explicit_remote_then_builds() {
             .all(|stage| stage.status == StageStatus::NotRun)
     );
 
-    assert!(
-        failed.stages[0]
-            .stderr
-            .contains("## [BLT] Branch: (detached HEAD)")
-    );
+    assert!(has_progress(
+        &failed.stages[0].stderr,
+        "Branch: (detached HEAD)"
+    ));
     let head = git(&checkout, &["rev-parse", "HEAD"]);
-    assert!(
-        failed.stages[0]
-            .stderr
-            .contains(&format!("## [BLT] Commit: {head}"))
-    );
+    assert!(has_progress(
+        &failed.stages[0].stderr,
+        &format!("Commit: {head}")
+    ));
 
     // No update stage in ordinary runs, keeping existing JSON positions.
     let output = wrapper(&checkout, &["--json"]);
