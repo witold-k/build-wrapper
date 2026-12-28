@@ -52,6 +52,9 @@ pub struct BltRunner {
     pub profile_detect: Option<CommandSpec>,
     pub recipe_exports: Vec<CommandSpec>,
     pub install: Option<CommandSpec>,
+    /// The install command also performs the production build (Cargo).
+    /// Allows the separate build stage to be omitted, after lint and tests.
+    pub install_builds: bool,
     /// Run bootstrap, preparation and setup only (no build, lint, test or install).
     pub configure_only: bool,
     pub run_setup: bool,
@@ -69,6 +72,7 @@ impl BltRunner {
             profile_detect: None,
             recipe_exports: Vec::new(),
             install: None,
+            install_builds: false,
             configure_only: false,
             run_setup: true,
             setup_mode: SetupMode::Always,
@@ -115,7 +119,9 @@ impl BltRunner {
             if self.commands.setup.is_none() {
                 return Err(BuildError::MissingSetupCommand);
             }
-        } else if self.commands.build.is_none() {
+        } else if self.commands.build.is_none()
+            && !(self.install_builds && self.install.is_some())
+        {
             return Err(BuildError::MissingBuildCommand);
         }
         if !self.project_dir.is_dir() {

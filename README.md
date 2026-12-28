@@ -127,7 +127,7 @@ source-root receipts are discarded on upgrade. The wrapper does not edit Git
 configuration or ignore rules. The receipt contains SHA-256 digests and stage statuses, not
 source content, raw environment variables or captured command output.
 
-Content fingerprints use a bounded sampled SHA-256 hash (`hash.rs`): the file
+Content fingerprints use a bounded sampled SHA-256 hash (`bs/hash.rs`): the file
 length and the hashes of its first, middle and last 1 KiB. Files of at most
 3 KiB are hashed completely. Metadata (size, timestamps and Unix change
 metadata) is also checked; edits outside the sample regions are not guaranteed
@@ -295,22 +295,29 @@ option restrictions as `--clean`.
 build-wrapper --install
 ```
 
-This runs the full pipeline in release mode and adds an `install` stage
-only after successful setup, build, lint and tests (where supported).
-Cargo uses `cargo build --release`, `cargo clippy --release`,
-`cargo test --release`, then `cargo install --path . --target-dir <target>`
-(the install command defaults to release). CMake configures Release and
-uses `cmake --install`; Meson configures `--buildtype=release` and uses
-`meson install --no-rebuild`. CMake and Meson reconfigure the selected build
-directory in release mode, including existing configurations. Use a separate
-`--target` if you want to keep an existing debug configuration.
+This validates and installs in release mode without a redundant production
+build command. Cargo runs `cargo clippy --release` and
+`cargo test --release` first, then
+`cargo install --path . --target-dir <target> --profile release --locked`.
+Cargo's install command performs the production build itself; the separate
+Build stage is reported as Skipped. Test binaries and lint checks may still
+require compilation. The locked install uses the dependency versions selected
+by validation. CMake configures Release and uses `cmake --install`; Meson
+configures `--buildtype=release` and uses `meson install --no-rebuild`.
+Meson dependency preparation via Conan also uses the Release host setting.
+CMake and Meson reconfigure the selected build directory in release mode,
+including existing configurations. Use a separate `--target` if you want to
+keep an existing debug configuration.
 
-Conan forces the host setting `build_type=Release` for dependency resolution,
-build and `conan export-pkg`. It publishes the validated package to the local
+Conan forces the host setting `build_type=Release` for the single
+`conan build --build=missing` invocation, which resolves dependencies and
+generates the toolchain itself, and for `conan export-pkg`. It omits the
+redundant separate `conan install` setup stage during `--install`.
+It publishes the validated package to the local
 Conan cache (not a remote), using the same output folder and recipe options.
 By default it uses `build/install-release` to avoid reusing a debug build.
 An explicit `--target` must point to a release-compatible build directory.
-Pass only configure arguments supported by all three Conan commands.
+Pass only configure arguments supported by both Conan build and export-pkg.
 For example, run `anyb --install` in a library project before building
 another project that requires that library.
 
@@ -835,50 +842,52 @@ resolution, process execution and validation remain independent. Native
 commands are passed as executable plus argument vectors.
 
 ```text
-CLI / recursive discovery                      main.rs
+CLI / recursive discovery                      cli/mod.rs
           |
-          +--> Git / VC update or latest       vc_system.rs, git_latest.rs
+          +--> Git / VC update or latest       vc/vc_system.rs, vc/git_latest.rs
           |    (host executable, before discovery)
           v
-Build-system detection + target resolution    build_system.rs
+Build-system dispatch + target resolution     bs/build_system.rs, bs/backend.rs
           |
           v
-Pixi/native wrapping + release/prepare plan    environment.rs, command.rs
+Pixi/native wrapping + release/prepare plan    bs/environment.rs, bs/command.rs
           |
-          +--> validation receipt lookup       cache.rs
+          +--> validation receipt lookup       bs/cache.rs
           |          | hit
           |          +------> UpToDate report
           | miss / --force
           v
 BltRunner: profile / prepare / setup / build / lint / test / install
-          |                                    blt.rs
+          |                                    bs/blt.rs
           v
 Native subprocess                             process.rs
           |
           v
 Structured stage report                       result.rs
           |
-          +--> successful stable receipt       cache.rs
-          +--> live/JSON reporting & clipboard main.rs, clipboard.rs, mux_system.rs
+          +--> successful stable receipt       bs/cache.rs
+          +--> live/JSON reporting & clipboard cli/mod.rs, mux/clipboard.rs, mux/mux_system.rs
 
 Independent destructive operations:
-    --clean       clean.rs (backend and guarded output removal)
-    --mrproper    clean.rs + git_mrproper.rs (Git source/submodule cleanup)
+    --clean       bs/clean.rs (backend and guarded output removal)
+    --mrproper    bs/clean.rs + vc/git_mrproper.rs (Git source/submodule cleanup)
 ```
 
 | Module | Responsibility |
 | --- | --- |
-| `main.rs` | CLI parsing, target selection, release orchestration, recursive runs and reporting |
-| `build_system.rs` | Detection, native command profiles, target and setup-marker rules |
-| `environment.rs` / `command.rs` | Executable/argument descriptions and Pixi/native environment binding |
-| `blt.rs` | Deterministic, uncached library pipeline; optional stages, fail-fast execution |
-| `cache.rs` | CLI freshness snapshot, per-project lock, atomic successful receipt, conservative invalidation |
-| `hash.rs` | Bounded sampled file fingerprints and SHA-256 aggregation |
+| `bin/build-wrapper.rs` / `cli/mod.rs` / `cli/args.rs` | Thin binary entry point, CLI parsing, recursive runs and reporting |
+| `bs/project.rs` / `bs/install.rs` / `bs/conan.rs` | Project and target discovery, release planning and Conan preparation |
+| `bs/build_system.rs` / `bs/backend.rs` | Stable public facade, detection precedence and common backend interface |
+| `bs/{bitbake,cargo,cmake,conan,just,lake,make,maven,meson}.rs` | Backend-specific detection, commands, target directories, installation and clean policy |
+| `bs/environment.rs` / `bs/command.rs` | Executable/argument descriptions and Pixi/native environment binding |
+| `bs/blt.rs` | Deterministic, uncached library pipeline; optional stages, fail-fast execution |
+| `bs/cache.rs` | CLI freshness snapshot, per-project lock, atomic successful receipt, conservative invalidation |
+| `bs/hash.rs` | Bounded sampled file fingerprints and SHA-256 aggregation |
 | `process.rs` / `result.rs` | Shell-free execution, live/captured output and stage/result types |
-| `progress.rs` | Monotonic invocation-relative timestamps for wrapper status messages |
-| `vc_system.rs` / `git_latest.rs` | Native VC updates and Git remote branch selection |
-| `clean.rs` / `git_mrproper.rs` | Guarded output removal, native clean and explicit destructive source restore |
-| `mux_system.rs` / `clipboard.rs` | Multiplexer detection, capture and platform clipboard integration |
+| `cli/progress.rs` | Monotonic invocation-relative timestamps for wrapper status messages |
+| `vc/vc_system.rs` / `vc/git_latest.rs` | Native VC updates and Git remote branch selection |
+| `bs/clean.rs` / `vc/git_mrproper.rs` | Guarded output removal, native clean and explicit destructive source restore |
+| `mux/mux_system.rs` / `mux/clipboard.rs` | Multiplexer detection, capture and platform clipboard integration |
 
 Direct library use of `BltRunner` deliberately stays independent of persistent
 CLI state, so aiagents and other API consumers decide whether to reuse results.

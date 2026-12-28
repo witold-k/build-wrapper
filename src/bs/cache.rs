@@ -1101,8 +1101,8 @@ impl<'a> ValidationCache<'a> {
         let started = Instant::now();
         hash.bytes(
             format!(
-                "{:?}:{:?}:{}",
-                self.system, self.runner.setup_mode, self.runner.run_setup
+                "{:?}:{:?}:{}:{}",
+                self.system, self.runner.setup_mode, self.runner.run_setup, self.runner.install_builds
             )
             .as_bytes(),
         );
@@ -1508,9 +1508,12 @@ impl<'a> ValidationCache<'a> {
         {
             return Err("requested pipeline stages changed".into());
         }
-        if !receipt
-            .stages
-            .contains(&(Stage::Build, StageStatus::Succeeded))
+        let build_status = if self.runner.install_builds && self.runner.commands.build.is_none() {
+            StageStatus::Skipped
+        } else {
+            StageStatus::Succeeded
+        };
+        if !receipt.stages.contains(&(Stage::Build, build_status))
             || receipt
                 .stages
                 .iter()

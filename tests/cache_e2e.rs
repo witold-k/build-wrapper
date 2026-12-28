@@ -147,7 +147,11 @@ fn assert_hit(f: &Fixture, args: &[&str], install: bool) {
     let result = f.run(args);
     assert_eq!(
         status(&result, Stage::Build),
-        StageStatus::UpToDate,
+        if install && f.project.join("Cargo.toml").is_file() {
+            StageStatus::Skipped
+        } else {
+            StageStatus::UpToDate
+        },
         "{result:?}"
     );
     if install {
@@ -158,11 +162,18 @@ fn assert_hit(f: &Fixture, args: &[&str], install: bool) {
 }
 
 fn assert_executed(report: RunReport) {
-    assert_eq!(
-        status(&report, Stage::Build),
-        StageStatus::Succeeded,
-        "{report:?}"
-    );
+    if status(&report, Stage::Build) == StageStatus::Skipped {
+        assert_eq!(status(&report, Stage::Lint), StageStatus::Succeeded);
+        assert_eq!(status(&report, Stage::Test), StageStatus::Succeeded);
+        assert_eq!(status(&report, Stage::Install), StageStatus::Succeeded);
+    } else {
+        assert_eq!(
+            status(&report, Stage::Build),
+            StageStatus::Succeeded,
+            "{report:?}"
+        );
+    }
+    assert!(report.succeeded());
 }
 
 // One end-to-end CLI matrix exercises every built-in backend; the native
@@ -191,7 +202,7 @@ echo "$1" >> "$CALLS"
 test ! -f "$FAIL"
 case "$1" in
 build) mkdir -p target; echo artifact > target/artifact;;
-install) mkdir -p "$ARTIFACT_ROOT/bin"; echo binary > "$ARTIFACT_ROOT/bin/cache-stub"; printf '{{"installs":{{"cache-stub 0.1.0 (path+file://%s)":{{"bins":["cache-stub"]}}}}}}\n' "$PWD" > "$ARTIFACT_ROOT/.crates2.json";;
+install) mkdir -p target "$ARTIFACT_ROOT/bin"; echo artifact > target/artifact; echo binary > "$ARTIFACT_ROOT/bin/cache-stub"; printf '{{"installs":{{"cache-stub 0.1.0 (path+file://%s)":{{"bins":["cache-stub"]}}}}}}\n' "$PWD" > "$ARTIFACT_ROOT/.crates2.json";;
 clean) rm -rf target;;
 esac"#));
                 ("target", vec!["--install"], true)
@@ -227,8 +238,7 @@ esac"#);
 echo "$1" >> "$CALLS"; test ! -f "$FAIL"
 case "$1" in
 profile) echo '["default"]';;
-install) mkdir -p build/install-release; echo configured > build/install-release/config;;
-build) echo artifact > build/install-release/artifact;;
+build) mkdir -p build/install-release; echo configured > build/install-release/config; echo artifact > build/install-release/artifact;;
 export-pkg) mkdir -p "$CONAN_HOME/p/b/pkg/p"; echo installed > "$CONAN_HOME/p/b/pkg/p/binary";;
 esac"#,
                 );
@@ -649,7 +659,7 @@ exec "$REAL_CARGO" "$@"
     let (second, diagnostics) = run();
     assert_eq!(
         status(&second, Stage::Build),
-        StageStatus::UpToDate,
+        StageStatus::Skipped,
         "{diagnostics}"
     );
     assert_eq!(status(&second, Stage::Test), StageStatus::UpToDate);
@@ -886,8 +896,7 @@ fn conan_inventory_excludes_work_trees_and_tracks_published_packages() {
 echo "$1" >> "$CALLS"
 case "$1" in
 profile) echo '["default"]';;
-install) mkdir -p build/install-release; echo configured > build/install-release/config;;
-build) echo artifact > build/install-release/artifact;;
+build) mkdir -p build/install-release; echo configured > build/install-release/config; echo artifact > build/install-release/artifact;;
 export-pkg)
     mkdir -p "$CONAN_HOME/p/b/pkg/p" test_package/build test_package/generators
     echo installed > "$CONAN_HOME/p/b/pkg/p/binary"

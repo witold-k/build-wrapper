@@ -1,155 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use build_wrapper::CommandSpec;
-use build_wrapper::process::OutputMode;
-use build_wrapper::progress;
-use build_wrapper::{
+mod args;
+pub mod progress;
+
+use self::args::{take_value, usage};
+use crate::bs::conan::{conan_bootstrap, conan_meson_prepare};
+use crate::bs::install::release_install;
+use crate::bs::project::{discover, select_target};
+use crate::process::OutputMode;
+use crate::{
     BltRunner, BuildCommands, BuildConfig, BuildSystem, EnvironmentMode, ExecutionEnvironment,
     MuxSystem, RunReport, SetupMode, Stage, StageResult, StageStatus, VcSystem,
 };
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-
-fn usage() -> &'static str {
-    r#"build-wrapper - Build, lint and test projects
-
-USAGE:
-    build-wrapper [OPTIONS]
-    build-wrapper -r [DIR] [OPTIONS]
-
-OPTIONS:
-    -h, --help
-        Show this help message.
-
-    --project DIR
-        Project directory (default: current directory).
-
-    -r, --recursive [DIR]
-        Discover and validate projects recursively.
-        Defaults to the current directory when DIR is omitted.
-        Continue processing other projects after a failure.
-
-    --system SYSTEM
-        Override automatic build-system detection.
-        Supported: bitbake, cargo, cmake, conan, just, lake, lean, make, maven, meson.
-
-    --update [REMOTE]
-        Update the current working copy before setup/build/lint/test.
-        Uses its native VC executable; optional remote overrides the default.
-
-    --latest
-        Fetch all Git remotes, switch to the newest remote branch, then build.
-        Requires clean tracked files; existing branches are fast-forwarded only.
-
-    --vc-system SYSTEM
-        Override VC detection for --update: git, svn, mercurial, bazaar, pijul.
-
-    --cb
-        Copy the current multiplexer pane and full scrollback to the clipboard.
-        Alone: copy only. With other options: copy after execution, even on failure.
-
-    --mux-system SYSTEM
-        Override --cb detection: tmux, zellij, rmux, psmux.
-
-    --environment MODE
-        Execution environment: auto (default), native, or pixi.
-
-    --pixi-env NAME
-        Select a named Pixi environment; requires a Pixi manifest.
-
-    --pixi-manifest FILE
-        Explicit Pixi manifest (useful for shared workspaces outside the source tree).
-
-    -i, --isolated
-        Use $HOME/.products/<project path relative to HOME>.
-        Existing isolated directories are selected automatically.
-        Supported for Cargo, CMake and Meson.
-
-    --clean
-        Clean the selected output directory and exit without building.
-        Can be combined with --isolated or --target.
-
-    --mrproper
-        DESTRUCTIVE: clean build outputs and reset the entire Git repository,
-        including ignored/untracked files and recursive submodules.
-
-    --target DIR
-        Override the build target directory.
-        Defaults to the selected build system's conventional directory.
-
-    --commands FILE.json
-        Replace the detected build commands with a JSON BuildCommands file.
-
-    --setup MODE
-        Control the setup stage: auto (default), always, or never.
-
-    --no-setup
-        Skip the setup stage; equivalent to --setup never.
-
-    --configure-arg ARG
-        Append an argument to CMake, Meson or Conan setup.
-        For Conan, shared arguments also reach the build and export-pkg commands.
-        May be specified multiple times.
-
-    --recipe RECIPE
-        BitBake recipe or image; repeat for multiple targets.
-
-    --test-task TASK
-        Optional BitBake task to execute after a successful build.
-
-    --force
-        Ignore any successful validation receipt and execute the full pipeline.
-
-    --install
-        Build, lint and test in release mode, then install on success.
-        Supported: Cargo, CMake, Meson, Conan.
-
-    --configure
-        Run setup (including Conan preparation for Meson projects), without building.
-        Use --configure -- ARGS... to forward additional setup arguments.
-
-    --erroronly
-        Discard child stdout; keep stderr and stage status. With --json, retain the report.
-
-    --debug
-        Show detailed validation-cache diagnostics on stderr.
-
-    --json
-        Emit a JSON report instead of human-readable output.
-        Recursive mode emits one aggregate report.
-
-RECURSIVE MODE:
-    Supports --isolated, --force, --setup, --no-setup, --environment, --pixi-env, --debug and --json.
-    Single-project overrides and --configure are not supported.
-    Skips .products, .git, .lake, .pixi, target, build, node_modules,
-    .build-wrapper-cache and directory symlinks.
-
-EXAMPLES:
-    build-wrapper
-    build-wrapper --project ./my-project
-    build-wrapper --update github
-    build-wrapper --cb
-    build-wrapper --cb --mux-system rmux
-    build-wrapper --system cmake --setup always
-    build-wrapper --configure -- -DCMAKE_BUILD_TYPE=Release
-    build-wrapper -r
-    build-wrapper --recursive ./projects --json
-
-EXIT CODES:
-    0    All requested stages succeeded.
-    1    Validation failed in at least one project.
-    2    Configuration or discovery error (including no projects found).
-
-Commands are executed directly, never through a shell.
-"#
-}
-
-fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
-    args.next()
-        .ok_or_else(|| format!("missing value for {flag}"))
-}
 
 fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
     let mut project = PathBuf::from(".");
@@ -385,7 +251,7 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
                 progress::emit(format_args!("Version control: Git"));
                 progress::emit(format_args!("Latest: Running"));
             }
-            build_wrapper::git_latest::latest_with_output(&project, output_mode)
+            crate::git_latest::latest_with_output(&project, output_mode)
         } else {
             let remote = update.expect("update or latest requested");
             let vc = match vc_system_name.as_deref() {
@@ -459,7 +325,7 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
     if clean || mrproper {
         invalidate_cache(&project);
         let root = if mrproper {
-            Some(build_wrapper::git_mrproper::repository_root(&project)?)
+            Some(crate::git_mrproper::repository_root(&project)?)
         } else {
             None
         };
@@ -528,7 +394,7 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
                     "Build system: {system:?}, Environment: {environment}"
                 ));
             }
-            build_wrapper::clean::clean_with_output(
+            crate::clean::clean_with_output(
                 system,
                 &project,
                 &target,
@@ -565,7 +431,7 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
             if !json {
                 progress::emit(format_args!("Mrproper: Running"));
             }
-            let stage = build_wrapper::git_mrproper::mrproper_with_output(&root, output_mode);
+            let stage = crate::git_mrproper::mrproper_with_output(&root, output_mode);
             if !json {
                 print_stage_result(&stage, &root);
             }
@@ -653,9 +519,12 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
                 Some(environment.wrap_command(release_install(system, &config, &mut commands)?)?);
             setup_mode = SetupMode::Always;
         }
-        if let Some((prepare, native_file)) =
+        if let Some((mut prepare, native_file)) =
             conan_meson_prepare(&project, system, &config.target_dir)
         {
+            if install {
+                prepare.args.extend(["-s:h".into(), "build_type=Release".into()]);
+            }
             commands
                 .setup
                 .as_mut()
@@ -713,7 +582,7 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
                 project.display()
             )
         };
-        let output = build_wrapper::process::execute_with_output(setup, &project, output_mode)
+        let output = crate::process::execute_with_output(setup, &project, output_mode)
             .map_err(launch_error)?;
         if !json {
             return Ok(output.status.success());
@@ -735,6 +604,7 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
     runner.prepare = prepare_command;
     runner.configure_only = configure_only;
     runner.install = install_command;
+    runner.install_builds = install && detected_system == Some(BuildSystem::Cargo);
     if let Some(bootstrap) = bootstrap {
         bootstrap.apply(&mut runner);
     }
@@ -770,13 +640,13 @@ fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
 }
 
 fn invalidate_cache(project: &Path) {
-    if let Err(err) = build_wrapper::cache::invalidate(project) {
+    if let Err(err) = crate::cache::invalidate(project) {
         progress::emit(format_args!("Cannot invalidate validation cache: {err}"));
     }
 }
 
 fn invalidate_selected_cache(project: &Path, system: BuildSystem, target: &Path) {
-    if let Err(err) = build_wrapper::cache::invalidate_target(project, system, target) {
+    if let Err(err) = crate::cache::invalidate_target(project, system, target) {
         progress::emit(format_args!(
             "Cannot invalidate selected validation cache: {err}"
         ));
@@ -798,7 +668,7 @@ fn run_cached_pipeline(
         progress::emit(format_args!("Cache: Opening validation state"));
     }
     let cache =
-        match build_wrapper::cache::ValidationCache::new(runner, system, target, environment) {
+        match crate::cache::ValidationCache::new(runner, system, target, environment) {
             Ok(cache) => cache.with_diagnostics(diagnostics),
             Err(err) => {
                 if !json || diagnostics {
@@ -882,7 +752,7 @@ fn run_pipeline(
     runner: &BltRunner,
     project: &Path,
     mode: OutputMode,
-) -> Result<build_wrapper::RunReport, build_wrapper::BuildError> {
+) -> Result<crate::RunReport, crate::BuildError> {
     runner.run_with_output_mode(
         mode,
         |stage| {
@@ -898,7 +768,7 @@ fn run_pipeline(
     )
 }
 
-fn print_stage_result(result: &build_wrapper::StageResult, project: &Path) {
+fn print_stage_result(result: &crate::StageResult, project: &Path) {
     if result.status == StageStatus::UpToDate {
         progress::emit(format_args!("{:?}: Up to date", result.stage));
     } else {
@@ -913,168 +783,6 @@ fn print_stage_result(result: &build_wrapper::StageResult, project: &Path) {
             eprintln!("working directory: {}", project.display());
         }
         eprintln!("failed: {:?} (exit {:?})", result.stage, result.exit_code);
-    }
-}
-
-fn conan_meson_prepare(
-    project: &Path,
-    system: BuildSystem,
-    target: &Path,
-) -> Option<(build_wrapper::CommandSpec, PathBuf)> {
-    if system != BuildSystem::Meson || !project.join("conanfile.txt").is_file() {
-        return None;
-    }
-    let folder = if target.is_absolute() {
-        target.to_path_buf()
-    } else {
-        project.join(target)
-    };
-    // Conan's MesonToolchain generator writes the native file to the
-    // requested output directory. This uses the same folder for both tools.
-    let prepare = BuildSystem::Conan
-        .commands(project, target)
-        .setup
-        .expect("Conan always has an install command");
-    Some((prepare, folder.join("conan_meson_native.ini")))
-}
-
-#[derive(serde::Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct ProjectConfig {
-    #[serde(default)]
-    conan: ConanConfig,
-}
-
-#[derive(serde::Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct ConanConfig {
-    #[serde(default)]
-    local_recipes: Vec<PathBuf>,
-}
-
-struct ConanBootstrap {
-    check: CommandSpec,
-    detect: CommandSpec,
-    exports: Vec<CommandSpec>,
-}
-
-impl ConanBootstrap {
-    fn apply(self, runner: &mut BltRunner) {
-        runner.profile_check = Some(self.check);
-        runner.profile_detect = Some(self.detect);
-        runner.recipe_exports = self.exports;
-    }
-}
-
-fn conan_bootstrap(
-    project: &Path,
-    environment: &ExecutionEnvironment,
-) -> Result<ConanBootstrap, String> {
-    let path = project.join("build-wrapper.toml");
-    let config = match fs::read_to_string(&path) {
-        Ok(contents) => toml::from_str::<ProjectConfig>(&contents)
-            .map_err(|err| format!("invalid {}: {err}", path.display()))?,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => ProjectConfig::default(),
-        Err(err) => return Err(format!("cannot read {}: {err}", path.display())),
-    };
-    let mut exports = Vec::new();
-    for recipe in config.conan.local_recipes {
-        if recipe.is_absolute() || recipe.as_os_str().is_empty() {
-            return Err("Conan local_recipes entries must be relative to the project".into());
-        }
-        let resolved = project
-            .join(&recipe)
-            .canonicalize()
-            .map_err(|err| format!("invalid local Conan recipe {}: {err}", recipe.display()))?;
-        if !resolved.starts_with(project) || !resolved.join("conanfile.py").is_file() {
-            return Err(format!(
-                "local Conan recipe must be a project directory containing conanfile.py: {}",
-                recipe.display()
-            ));
-        }
-        let resolved = resolved.to_str().ok_or("local recipe path is not UTF-8")?;
-        exports
-            .push(environment.wrap_command(CommandSpec::new("conan").args(["export", resolved]))?);
-    }
-    Ok(ConanBootstrap {
-        check: environment.wrap_command(CommandSpec::new("conan").args([
-            "profile",
-            "list",
-            "--format=json",
-        ]))?,
-        detect: environment.wrap_command(CommandSpec::new("conan").args(["profile", "detect"]))?,
-        exports,
-    })
-}
-
-fn release_install(
-    system: BuildSystem,
-    config: &BuildConfig,
-    commands: &mut BuildCommands,
-) -> Result<CommandSpec, String> {
-    let target = config.project_dir.join(&config.target_dir);
-    let target_arg = target.to_str().ok_or("target path is not UTF-8")?;
-    match system {
-        BuildSystem::Cargo => {
-            for cmd in [&mut commands.build, &mut commands.lint, &mut commands.test]
-                .into_iter()
-                .flatten()
-            {
-                cmd.args.push("--release".into());
-            }
-            Ok(CommandSpec::new("cargo").args([
-                "install",
-                "--path",
-                ".",
-                "--target-dir",
-                target_arg,
-            ]))
-        }
-        BuildSystem::Cmake => {
-            commands
-                .setup
-                .as_mut()
-                .unwrap()
-                .args
-                .push("-DCMAKE_BUILD_TYPE=Release".into());
-            commands
-                .build
-                .as_mut()
-                .unwrap()
-                .args
-                .extend(["--config".into(), "Release".into()]);
-            commands
-                .test
-                .as_mut()
-                .unwrap()
-                .args
-                .extend(["-C".into(), "Release".into()]);
-            Ok(CommandSpec::new("cmake").args(["--install", target_arg, "--config", "Release"]))
-        }
-        BuildSystem::Meson => {
-            let setup = commands.setup.as_mut().unwrap();
-            setup.args.push("--buildtype=release".into());
-            if target.join("meson-private/coredata.dat").is_file() {
-                setup.args.push("--reconfigure".into());
-            }
-            Ok(CommandSpec::new("meson").args(["install", "-C", target_arg, "--no-rebuild"]))
-        }
-        BuildSystem::Conan => {
-            // Export the binaries just built and validated, rather than
-            // rebuilding them in the cache with conan create.
-            let release = ["-s:h", "build_type=Release"];
-            for cmd in [&mut commands.setup, &mut commands.build]
-                .into_iter()
-                .flatten()
-            {
-                cmd.args.extend(release.map(str::to_owned));
-            }
-            Ok(CommandSpec::new("conan")
-                .args(["export-pkg", ".", "--output-folder", target_arg])
-                .args(config.setup_args.clone())
-                .args(release))
-        }
-        _ => Err(format!("--install is not supported for {system:?}")),
     }
 }
 
@@ -1105,97 +813,6 @@ fn resolve_environment(
         });
     }
     ExecutionEnvironment::resolve(project, mode, name)
-}
-
-fn select_target(
-    project: &Path,
-    system: BuildSystem,
-    explicit: Option<PathBuf>,
-    isolated: bool,
-    environment: &ExecutionEnvironment,
-) -> Result<PathBuf, String> {
-    if let Some(target) = explicit {
-        return Ok(target);
-    }
-    let supported = matches!(
-        system,
-        BuildSystem::Cargo | BuildSystem::Cmake | BuildSystem::Meson
-    );
-    if !supported && isolated {
-        return Err(format!(
-            "isolated build directory is not supported for {system:?}"
-        ));
-    }
-    let candidate = env::var_os("HOME")
-        .and_then(|home| PathBuf::from(home).canonicalize().ok())
-        .and_then(|home| {
-            let relative = project.strip_prefix(&home).ok()?;
-            if relative.as_os_str().is_empty() || relative.starts_with(".products") {
-                return None;
-            }
-            Some(home.join(".products").join(relative))
-        });
-    if let Some(path) = candidate.filter(|path| supported && (isolated || path.is_dir())) {
-        return Ok(path);
-    }
-    if isolated {
-        return Err(
-            "isolated builds require a source directory below HOME, outside .products".to_owned(),
-        );
-    }
-    system.resolve_default_target_dir(project, environment)
-}
-
-fn discover(root: &Path) -> Result<Vec<(PathBuf, BuildSystem)>, String> {
-    let root = root
-        .canonicalize()
-        .map_err(|e| format!("invalid recursive directory {}: {e}", root.display()))?;
-    let mut pending = vec![root];
-    let mut projects = Vec::new();
-    while let Some(dir) = pending.pop() {
-        // Yocto work trees contain generated projects and must be built with
-        // explicit recipe selection rather than recursively as native projects.
-        if BuildSystem::is_bitbake_build_dir(&dir) || dir.join("oe-init-build-env").is_file() {
-            continue;
-        }
-        if let Some(system) = BuildSystem::detect(&dir) {
-            projects.push((dir.clone(), system));
-        }
-        let entries =
-            fs::read_dir(&dir).map_err(|e| format!("cannot scan {}: {e}", dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("cannot scan {}: {e}", dir.display()))?;
-            let kind = entry
-                .file_type()
-                .map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
-            if !kind.is_dir() {
-                continue;
-            }
-            let name = entry.file_name();
-            if matches!(
-                name.to_str(),
-                Some(
-                    ".products"
-                        | ".git"
-                        | ".svn"
-                        | ".hg"
-                        | ".bzr"
-                        | ".pijul"
-                        | ".lake"
-                        | ".pixi"
-                        | "target"
-                        | "build"
-                        | "node_modules"
-                        | ".build-wrapper-cache"
-                )
-            ) {
-                continue;
-            }
-            pending.push(entry.path());
-        }
-    }
-    projects.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(projects)
 }
 
 fn run_recursive(
@@ -1320,7 +937,8 @@ fn run_recursive(
     Ok(failed == 0)
 }
 
-fn main() {
+/// CLI entry point; the binary owns the process exit code.
+pub fn run_cli() -> i32 {
     progress::init();
     let mut clipboard = None;
     let mut code = match run(&mut clipboard) {
@@ -1338,7 +956,7 @@ fn main() {
                 "no active multiplexer detected; use --mux-system to select one".to_owned()
             })
             .and_then(MuxSystem::capture)
-            .and_then(|text| build_wrapper::clipboard::copy(&text));
+            .and_then(|text| crate::clipboard::copy(&text));
         if let Err(err) = result {
             eprintln!("clipboard: {err}");
             if code == 0 {
@@ -1346,118 +964,6 @@ fn main() {
             }
         }
     }
-    if code != 0 {
-        std::process::exit(code);
-    }
+    code
 }
 
-#[cfg(test)]
-mod isolated_tests {
-    use super::*;
-
-    #[test]
-    fn explicit_target_takes_precedence() {
-        let target = PathBuf::from("custom");
-        assert_eq!(
-            select_target(
-                Path::new("/"),
-                BuildSystem::Cargo,
-                Some(target.clone()),
-                false,
-                &ExecutionEnvironment::Native
-            )
-            .unwrap(),
-            target
-        );
-    }
-
-    #[test]
-    fn unsupported_isolation_is_rejected() {
-        assert!(
-            select_target(
-                Path::new("/"),
-                BuildSystem::Make,
-                None,
-                true,
-                &ExecutionEnvironment::Native
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn outside_home_uses_default_or_rejects_isolation() {
-        assert_eq!(
-            select_target(
-                Path::new("/"),
-                BuildSystem::Cmake,
-                None,
-                false,
-                &ExecutionEnvironment::Native
-            )
-            .unwrap(),
-            PathBuf::from("build")
-        );
-        assert!(
-            select_target(
-                Path::new("/"),
-                BuildSystem::Cargo,
-                None,
-                true,
-                &ExecutionEnvironment::Native
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn isolated_path_is_mirrored_and_reused() {
-        let Some(home) = env::var_os("HOME").and_then(|h| PathBuf::from(h).canonicalize().ok())
-        else {
-            return;
-        };
-        let relative = PathBuf::from(format!(
-            "build-wrapper-isolation-test-{}",
-            std::process::id()
-        ))
-        .join("nested/project");
-        let project = home.join(&relative);
-        let product = home.join(".products").join(&relative);
-        assert_eq!(
-            select_target(
-                &project,
-                BuildSystem::Cargo,
-                None,
-                true,
-                &ExecutionEnvironment::Native
-            )
-            .unwrap(),
-            product
-        );
-        assert_eq!(
-            select_target(
-                &project,
-                BuildSystem::Cmake,
-                None,
-                false,
-                &ExecutionEnvironment::Native
-            )
-            .unwrap(),
-            PathBuf::from("build")
-        );
-        fs::create_dir_all(&product).unwrap();
-        let actual = select_target(
-            &project,
-            BuildSystem::Cargo,
-            None,
-            false,
-            &ExecutionEnvironment::Native,
-        );
-        fs::remove_dir_all(
-            home.join(".products")
-                .join(relative.components().next().unwrap().as_os_str()),
-        )
-        .unwrap();
-        assert_eq!(actual.unwrap(), product);
-    }
-}

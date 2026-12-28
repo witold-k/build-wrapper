@@ -33,6 +33,52 @@ impl Drop for Project {
 }
 
 #[test]
+fn backend_dispatch_preserves_detection_priority_and_native_defaults() {
+    let project = Project::new();
+    project.bitbake();
+    let markers = [
+        ("Cargo.toml", BuildSystem::Cargo, "target"),
+        ("lakefile.toml", BuildSystem::Lake, ".lake/build"),
+        ("conanfile.py", BuildSystem::Conan, "build"),
+        ("meson.build", BuildSystem::Meson, "build"),
+        ("conanfile.txt", BuildSystem::Conan, "build"),
+        ("CMakeLists.txt", BuildSystem::Cmake, "build"),
+        ("pom.xml", BuildSystem::Maven, "target"),
+        ("Justfile", BuildSystem::Just, "target"),
+        ("Makefile", BuildSystem::Make, "build"),
+    ];
+    for (marker, _, _) in markers {
+        fs::write(project.0.join(marker), "").unwrap();
+    }
+    assert_eq!(BuildSystem::detect(&project.0), Some(BuildSystem::Bitbake));
+    assert_eq!(
+        BuildSystem::Bitbake.default_target_dir(&project.0),
+        PathBuf::from(".")
+    );
+    fs::remove_dir_all(project.0.join("conf")).unwrap();
+
+    for (marker, system, target) in markers {
+        assert_eq!(BuildSystem::detect(&project.0), Some(system), "{marker}");
+        // Cargo resolves its actual target via cargo metadata; it is covered
+        // by the native Cargo target-directory tests, not this marker fixture.
+        if system != BuildSystem::Cargo {
+            assert_eq!(system.default_target_dir(&project.0), PathBuf::from(target));
+        }
+        let expected = match system {
+            BuildSystem::Cmake => Some(project.0.join("output/CMakeCache.txt")),
+            BuildSystem::Meson => Some(project.0.join("output/meson-private/coredata.dat")),
+            _ => None,
+        };
+        assert_eq!(
+            system.setup_marker(&project.0, std::path::Path::new("output")),
+            expected
+        );
+        fs::remove_file(project.0.join(marker)).unwrap();
+    }
+    assert_eq!(BuildSystem::detect(&project.0), None);
+}
+
+#[test]
 fn conan_profiles_preserve_shared_arguments_and_require_python_for_build() {
     let project = Project::new();
     fs::write(project.0.join("CMakeLists.txt"), "").unwrap();

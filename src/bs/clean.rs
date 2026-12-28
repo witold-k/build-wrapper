@@ -12,7 +12,7 @@ use std::time::Instant;
 
 /// Validate before running a native clean command as well as before removing
 /// the directory. Never follow symlinks to an output tree.
-fn validate_target(project: &Path, target: &Path) -> Result<PathBuf, String> {
+pub(super) fn validate_target(project: &Path, target: &Path) -> Result<PathBuf, String> {
     let path = project.join(target);
     if !path.is_absolute() {
         return Err("clean requires an absolute project or target path".into());
@@ -198,49 +198,11 @@ pub fn clean_with_output(
         .map_err(|err| format!("cannot invalidate selected validation cache: {err}"))?;
     let command = if let Some(target) = &target {
         let t = target.to_str().ok_or("clean target is not UTF-8")?;
-        match system {
-            BuildSystem::Cargo => {
-                Some(CommandSpec::new("cargo").args(["clean", "--target-dir", t]))
-            }
-            BuildSystem::Cmake if target.join("CMakeCache.txt").is_file() => {
-                Some(CommandSpec::new("cmake").args(["--build", t, "--target", "clean"]))
-            }
-            BuildSystem::Meson if target.join("meson-private/coredata.dat").is_file() => {
-                Some(CommandSpec::new("meson").args(["compile", "-C", t, "--clean"]))
-            }
-            BuildSystem::Conan if target.join("meson/meson-private/coredata.dat").is_file() => {
-                let nested = validate_target(project, &target.join("meson"))?;
-                let nested = nested.to_str().ok_or("Meson target is not UTF-8")?;
-                Some(CommandSpec::new("meson").args(["compile", "-C", nested, "--clean"]))
-            }
-            BuildSystem::Make => Some(CommandSpec::new("make").args(["clean"])),
-            BuildSystem::Just => Some(CommandSpec::new("just").args(["clean"])),
-            BuildSystem::Maven => Some(CommandSpec::new("mvn").args(["clean"])),
-            BuildSystem::Lake => Some(CommandSpec::new("lake").args(["clean"])),
-            _ => None,
-        }
+        system.backend().clean_command(project, target, t)?
     } else {
-        if !BuildSystem::is_bitbake_build_dir(project)
-            || recipes.is_empty()
-            || recipes
-                .iter()
-                .any(|r| r.trim().is_empty() || r.starts_with('-'))
-        {
-            return Err(
-                "BitBake clean requires an initialized build directory and --recipe RECIPE".into(),
-            );
-        }
-        Some(
-            CommandSpec::new("bitbake")
-                .args(["-c", "clean"])
-                .args(recipes.to_vec()),
-        )
+        Some(super::bitbake::clean_recipes(project, recipes)?)
     };
-    let needs_configuration = command.is_some()
-        && matches!(
-            system,
-            BuildSystem::Cmake | BuildSystem::Meson | BuildSystem::Conan
-        );
+    let needs_configuration = command.is_some() && system.backend().clean_needs_configured_dir();
     let command = command
         .map(|cmd| environment.wrap_command(cmd))
         .transpose()?;

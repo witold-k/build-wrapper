@@ -392,8 +392,57 @@ fn invalid_local_recipe_is_rejected_before_bootstrap() {
 
 #[cfg(unix)]
 #[test]
-fn install_runs_release_cargo_pipeline_and_never_installs_after_failure() {
-    for fail in ["none", "build", "clippy", "test", "install"] {
+fn meson_install_prepares_conan_dependencies_in_release_and_builds_once() {
+    let f = Fixture::new();
+    f.tools();
+    fs::write(f.0.join("pixi.toml"), "").unwrap();
+    f.write_executable(
+        "conan",
+        r#"test "$TEST_PIXI" = activated || exit 91
+case "$1" in
+profile) printf '["default"]'; exit 0 ;;
+export) exit 0 ;;
+install)
+    test "$2" = . && test "$3" = --output-folder || exit 90
+    test "$#" = 7 && test "$5" = --build=missing &&
+        test "$6" = -s:h && test "$7" = build_type=Release || exit 89
+    mkdir -p "$4"
+    printf '[binaries]\n' > "$4/conan_meson_native.ini"
+    printf 'install\n' >> conan-calls
+    ;;
+*) exit 88 ;;
+esac"#,
+    );
+    let output = f.run(&["--install"]);
+    assert!(output.status.success(), "{output:?}");
+    let report: RunReport = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        fs::read_to_string(f.0.join("conan-calls")).unwrap(),
+        "install\n"
+    );
+    assert_eq!(
+        fs::read_to_string(f.0.join("meson-calls")).unwrap(),
+        "setup\ncompile\ninstall\n"
+    );
+    let setup = report
+        .stages
+        .iter()
+        .find(|s| s.stage == Stage::Setup)
+        .unwrap();
+    assert!(
+        setup.command.as_ref().unwrap().args.iter().any(|a| a == "--buildtype=release")
+    );
+    let install = report.stages.last().unwrap();
+    assert_eq!(install.status, StageStatus::Succeeded);
+    assert!(
+        install.command.as_ref().unwrap().args.iter().any(|a| a == "--no-rebuild")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn install_runs_single_release_cargo_build_and_never_installs_after_failure() {
+    for fail in ["none", "clippy", "test", "install"] {
         let f = Fixture::new();
         fs::write(f.0.join("Cargo.toml"), "").unwrap();
         fs::write(f.0.join("fail"), fail).unwrap();
@@ -402,11 +451,12 @@ fn install_runs_release_cargo_pipeline_and_never_installs_after_failure() {
             r#"action=$1
 printf '%s\n' "$action" >> calls
 case "$action" in
-build|clippy|test)
+clippy|test)
     case " $* " in *" --release "*) ;; *) exit 97;; esac
     ;;
 install)
     test "$2" = --path && test "$3" = . && test "$4" = --target-dir || exit 96
+    test "$6" = --profile && test "$7" = release && test "$8" = --locked || exit 94
     ;;
 *) exit 95;;
 esac
@@ -419,7 +469,11 @@ test "$action" != "$(cat fail)""#,
         assert_eq!(install.stage, Stage::Install);
         if fail == "none" {
             assert!(output.status.success(), "{output:?}");
-            assert_eq!(calls, "build\nclippy\ntest\ninstall\n");
+            assert_eq!(calls, "clippy\ntest\ninstall\n");
+            assert_eq!(
+                report.stages.iter().find(|s| s.stage == Stage::Build).unwrap().status,
+                StageStatus::Skipped
+            );
             assert_eq!(install.status, StageStatus::Succeeded);
         } else {
             assert_eq!(output.status.code(), Some(1));
@@ -611,7 +665,7 @@ fn conan_install_exports_release_package_only_after_successful_tests() {
 case "$1" in
 profile) printf '["default"]'; exit 0 ;;
 export) exit 0 ;;
-install|build|export-pkg)
+build|export-pkg)
     action=$1
     printf '%s\n' "$action" >> calls
     test "$2" = . && test "$3" = --output-folder || exit 90
@@ -619,7 +673,7 @@ install|build|export-pkg)
     test "$target" = "$PWD/build/install-release" || exit 89
     shift 4
     case "$action" in
-        install|build) test "$1" = --build=missing || exit 88; shift ;;
+        build) test "$1" = --build=missing || exit 88; shift ;;
     esac
     test "$#" = 4 && test "$1" = -o:h && test "$2" = 'fixture/*:shared=False' &&
         test "$3" = -s:h && test "$4" = build_type=Release || exit 87
@@ -657,12 +711,12 @@ touch tested"#,
         let calls = fs::read_to_string(f.0.join("calls")).unwrap();
         let (expected, status) = match fail {
             "none" => (
-                "install\nbuild\ntest\nexport-pkg\n",
+                "build\ntest\nexport-pkg\n",
                 StageStatus::Succeeded,
             ),
-            "build" => ("install\nbuild\n", StageStatus::NotRun),
-            "test" => ("install\nbuild\ntest\n", StageStatus::NotRun),
-            _ => ("install\nbuild\ntest\nexport-pkg\n", StageStatus::Failed),
+            "build" => ("build\n", StageStatus::NotRun),
+            "test" => ("build\ntest\n", StageStatus::NotRun),
+            _ => ("build\ntest\nexport-pkg\n", StageStatus::Failed),
         };
         assert_eq!(calls, expected);
         assert_eq!(install.status, status);

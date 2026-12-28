@@ -6,21 +6,19 @@
 //! The library does not access LLMs, modify source files, or run a shell.
 //! Callers decide whether and how to repair failed builds.
 
-pub mod blt;
-pub mod build_system;
-pub mod cache;
-pub mod clean;
-pub mod clipboard;
-pub mod command;
-pub mod environment;
-pub mod git_latest;
-pub mod git_mrproper;
-pub mod hash;
-pub mod mux_system;
+pub mod bs;
+pub mod cli;
+pub mod mux;
+pub mod vc;
+
 pub mod process;
-pub mod progress;
 pub mod result;
-pub mod vc_system;
+
+// Retain the former root module paths for existing library users.
+pub use bs::{blt, build_system, cache, clean, command, environment, hash};
+pub use cli::progress;
+pub use mux::{clipboard, mux_system};
+pub use vc::{git_latest, git_mrproper, vc_system};
 
 pub use blt::{BltRunner, BuildError, SetupMode};
 pub use build_system::{BuildConfig, BuildSystem};
