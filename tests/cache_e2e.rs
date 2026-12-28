@@ -246,6 +246,10 @@ build) mkdir -p build/install-release; echo configured > build/install-release/c
 export-pkg) mkdir -p "$CONAN_HOME/p/b/pkg/p"; echo installed > "$CONAN_HOME/p/b/pkg/p/binary";;
 esac"#,
                 );
+                f.tool(
+                    "python3",
+                    r#"printf '{"records":[["package","stub/1#r:id#p","%s/p/b/pkg/p"]],"installed":"%s/p/b/pkg/p"}\n' "$CONAN_HOME" "$CONAN_HOME""#,
+                );
                 ("build/install-release", vec!["--install"], true)
             }
             "maven" => {
@@ -518,6 +522,50 @@ fn actual_conan_installation_is_cached() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+    // Exercise real host and test-only dependencies, without network access.
+    let create_dependency = |name: &str| {
+        let path = f.root.join(name);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(
+            path.join("conanfile.py"),
+            format!(
+                r#"import os
+from conan import ConanFile
+from conan.tools.files import save
+class Dep(ConanFile):
+    name = "{name}"
+    version = "1.0"
+    package_type = "header-library"
+    def package(self):
+        save(self, os.path.join(self.package_folder, "include", "dep.h"), "// header")
+"#
+            ),
+        ).unwrap();
+        let result = Command::new("conan")
+            .current_dir(&path)
+            .env("CONAN_HOME", f.root.join("conan-home"))
+            .args(["create", ".", "--no-remote"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    };
+    create_dependency("cache-dep");
+    create_dependency("cache-testdep");
+    f.file(
+        "test_package/conanfile.py",
+        r#"from conan import ConanFile
+class PackageTest(ConanFile):
+    test_type = "explicit"
+    def requirements(self):
+        self.requires(self.tested_reference_str)
+        self.requires("cache-testdep/1.0")
+    def layout(self):
+        self.folders.build = "build"
+        self.folders.generators = "generators"
+    def test(self):
+        pass
+"#,
+    );
     f.file(
         "conanfile.py",
         r#"from conan import ConanFile
@@ -525,6 +573,7 @@ from conan.tools.meson import Meson, MesonToolchain
 class CacheProbe(ConanFile):
     name = "cacheprobe"
     version = "1.0"
+    requires = "cache-dep/1.0"
     settings = "os", "compiler", "build_type", "arch"
     def layout(self):
         self.folders.build = "meson"
@@ -542,6 +591,8 @@ class CacheProbe(ConanFile):
     f.file("main.c", "int main(void) { return 0; }\n");
     let args = ["--install"];
     assert_executed(f.run(&args));
+    assert_hit(&f, &args, true);
+    create_dependency("cache-unrelated");
     assert_hit(&f, &args, true);
 }
 
@@ -914,7 +965,7 @@ fn cache_diagnostics_are_opt_in_without_invalidating_receipts() {
                 .unwrap();
                 assert_eq!(status(&report, Stage::Build), StageStatus::UpToDate);
             } else {
-                assert!(stderr.contains("Build: Up to date"), "{stderr}");
+                assert!(stderr.contains("Nothing to do."), "{stderr}");
                 assert!(
                     stderr.contains("Build system: Make, Environment: Native"),
                     "{stderr}"
@@ -1012,6 +1063,10 @@ export-pkg)
     echo generated > test_package/generators/toolchain;;
 esac"#,
     );
+    f.tool(
+        "python3",
+        r#"printf '{"records":[["recipe","dependency/1#r","%s/p/dependency/e"],["sources","dependency/1#r","%s/p/dependency/es"],["package","dependency/1#r:id#p","%s/p/b/dependency/p"],["package","stub/1#r:id#p","%s/p/b/pkg/p"]],"installed":"%s/p/b/pkg/p"}\n' "$CONAN_HOME" "$CONAN_HOME" "$CONAN_HOME" "$CONAN_HOME" "$CONAN_HOME""#,
+    );
     let args = ["--install"];
     let result = f.command().arg("--debug").args(args).output().unwrap();
     let diagnostics = String::from_utf8_lossy(&result.stderr).into_owned();
@@ -1031,6 +1086,12 @@ esac"#,
     // mutations, recipe changes and a dangling link becoming valid are not.
     fs::write(scratch.join("object-0"), "new").unwrap();
     fs::write(sources.join("more-source"), "new").unwrap();
+    let unrelated = store.join("b/unrelated/p");
+    fs::create_dir_all(&unrelated).unwrap();
+    for index in 0..500 {
+        fs::write(unrelated.join(format!("unrelated-{index}")), "unrelated").unwrap();
+    }
+    fs::write(store.join("cache.sqlite3"), "unrelated index update").unwrap();
     f.file("test_package/build/artifact", "generated again");
     assert_hit(&f, &args, true);
     fs::write(binary.join("libdependency.a"), "updated binary").unwrap();

@@ -442,7 +442,7 @@ fn progress_timestamps_are_monotonic_and_include_elapsed_stage_time() {
     let mut build_finished = None;
     for line in stderr
         .lines()
-        .filter_map(|line| line.strip_prefix("## [BLT] "))
+        .filter_map(|line| line.strip_prefix("[BLT] "))
     {
         let (timestamp, message) = line.split_once(' ').unwrap();
         let (seconds, millis) = timestamp.split_once('.').unwrap();

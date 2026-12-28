@@ -19,7 +19,7 @@ use std::time::Instant;
 
 const CACHE_DIR: &str = ".build-wrapper-cache";
 const STATE: &str = "state.json";
-const SCHEMA: u32 = 6;
+const SCHEMA: u32 = 7;
 const SAMPLES: &str = "samples-v1.json";
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
@@ -590,95 +590,118 @@ fn conan_storage(values: &Env) -> Fallible<PathBuf> {
     Ok(home.join("p"))
 }
 
-// Conan 2 stores recipes as <storage>/<recipe>/e and es, downloaded packages
-// as <storage>/<package>/p, and locally built packages as
-// <storage>/b/<package>/p. Its index records the selected revisions.
-// Never recurse into scratch trees (s, b, d, t): a successful build depends
-// on published recipes and packages, not on unrelated unpacked sources,
-// compiler intermediates, download caches or temporary symlinks.
-fn conan_inventory(hash: &mut Hash, root: &Path) -> Fallible<(usize, usize)> {
-    hash.path(root);
-    match fs::symlink_metadata(root) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => {
-            return Err(
-                format!("Conan storage is not a real directory: {}", root.display()).into(),
-            );
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            hash.bytes(b"absent");
-            return Ok((0, 0));
-        }
-        Err(err) => {
-            return Err(format!("cannot inspect Conan storage {}: {err}", root.display()).into());
-        }
-    }
-    for name in ["cache.sqlite3", "cache.sqlite3-wal"] {
-        let path = root.join(name);
-        hash.optional(&path, false)
-            .map_err(|err| format!("Conan index {}: {err}", path.display()))?;
-    }
-    fn entries(dir: &Path) -> Fallible<Vec<PathBuf>> {
-        match fs::read_dir(dir) {
-            Ok(entries) => {
-                let mut paths = entries
-                    .map(|e| e.map(|e| e.path()))
-                    .collect::<io::Result<Vec<_>>>()?;
-                paths.sort_unstable();
-                Ok(paths)
+// Resolve the same local-only dependency graphs as the pipeline. Never
+// enumerate the shared Conan storage or hash its global SQLite index.
+#[derive(Deserialize)]
+struct ConanScope {
+    records: Vec<(String, String, PathBuf)>,
+    installed: Option<PathBuf>,
+}
+
+fn conan_inventory(
+    hash: &mut Hash,
+    root: &Path,
+    runner: &BltRunner,
+    environment: &ExecutionEnvironment,
+    values: &Env,
+    system: BuildSystem,
+) -> Fallible<(usize, usize)> {
+    let mut commands = Vec::new();
+    let stages = if system == BuildSystem::Conan {
+        vec![&runner.commands.setup, &runner.commands.build, &runner.install]
+    } else {
+        vec![&runner.prepare]
+    };
+    for command in stages.into_iter().flatten() {
+        let args = if command.program == "conan" {
+            &command.args[..]
+        } else if matches!(environment, ExecutionEnvironment::Pixi { .. }) {
+            let separator = command.args.iter().position(|arg| arg == "--")
+                .ok_or("unrecognized Conan command")?;
+            if command.args.get(separator + 1).map(String::as_str) != Some("conan") {
+                return Err("unrecognized Conan command".into());
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(err) => {
-                Err(format!("cannot enumerate Conan storage {}: {err}", dir.display()).into())
-            }
+            &command.args[separator + 2..]
+        } else {
+            return Err("unrecognized Conan command".into());
+        };
+        if !command.env.is_empty() {
+            return Err("custom Conan command environment".into());
+        }
+        commands.push(args);
+    }
+    if commands.is_empty() {
+        return Err("missing Conan graph command".into());
+    }
+    // Pip/venv installations may use a different interpreter than PATH's
+    // python3. Use the Conan entry point's Python shebang where available.
+    let mut python = "python3".to_owned();
+    if let Some(conan) = program_path("conan", &runner.project_dir, values) {
+        use std::io::Read;
+        let mut header = Vec::new();
+        File::open(conan)?.take(1024).read_to_end(&mut header)?;
+        if let Some(line) = header.split(|b| *b == b'\n').next()
+            && let Ok(line) = std::str::from_utf8(line)
+            && let Some(interpreter) = line.strip_prefix("#!")
+            && let Some(path) = interpreter.split_whitespace().next()
+            && Path::new(path).is_absolute()
+            && Path::new(path).file_name().is_some_and(|name| name.to_string_lossy().starts_with("python"))
+        {
+            python = path.to_owned();
         }
     }
+    let args = serde_json::to_string(&commands)?;
+    let command = environment.wrap_command(CommandSpec::new(python).args([
+        "-c", include_str!("conan_cache.py"), args.as_str(),
+    ]))?;
+    let result = process::execute(&command, &runner.project_dir)?;
+    if !result.status.success() {
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let reason = stderr.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("no diagnostic");
+        return Err(format!("Conan graph probe failed ({}): {reason}", result.status).into());
+    }
+    let mut scope: ConanScope = serde_json::from_slice(&result.stdout)?;
+    scope.records.sort_unstable();
+    scope.records.dedup();
+    let root = root.canonicalize()?;
+    hash.path(&root);
     let mut files = 0;
-    let mut package_files = 0;
-    let mut records = entries(root)?;
-    let builds = root.join("b");
-    match fs::symlink_metadata(&builds) {
-        Ok(meta) if meta.is_dir() => records.extend(entries(&builds)?),
-        Ok(_) => return Err(format!("invalid Conan build storage {}", builds.display()).into()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
-    for record in records {
-        if record == builds || record == root.join("t") {
-            continue;
+    let mut installed_files = 0;
+    let mut scanned = BTreeMap::new();
+    let mut found_install = false;
+    for (kind, reference, path) in scope.records {
+        if reference.is_empty() || !path.is_absolute() || !path.starts_with(&root) {
+            return Err("invalid Conan cache scope".into());
         }
-        let metadata = fs::symlink_metadata(&record)
-            .map_err(|err| format!("cannot inspect Conan record {}: {err}", record.display()))?;
-        if !metadata.is_dir() {
-            continue;
-        }
-        for kind in ["e", "es", "p"] {
-            let path = record.join(kind);
-            match fs::symlink_metadata(&path) {
-                Ok(meta) if meta.is_dir() => {
-                    let count = inventory_tree(hash, &path, &[], false, true)?;
-                    files += count;
-                    if kind == "p" {
-                        package_files += count;
-                    }
+        hash.bytes(kind.as_bytes());
+        hash.bytes(reference.as_bytes());
+        hash.path(&path);
+        let count = if let Some(count) = scanned.get(&path) {
+            *count
+        } else {
+            let count = match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() && path.canonicalize()?.starts_with(&root) => {
+                    inventory_tree(hash, &path, &[], false, true)?
                 }
-                Ok(_) => {
-                    return Err(
-                        format!("invalid Conan inventory directory {}", path.display()).into(),
-                    );
+                Err(err) if kind == "sources" && err.kind() == io::ErrorKind::NotFound => {
+                    hash.bytes(b"absent");
+                    0
                 }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(format!(
-                        "cannot inspect Conan inventory {}: {err}",
-                        path.display()
-                    )
-                    .into());
-                }
-            }
+                _ => return Err(format!("missing or invalid scoped Conan directory {}", path.display()).into()),
+            };
+            files += count;
+            scanned.insert(path.clone(), count);
+            count
+        };
+        if kind == "package" && scope.installed.as_ref() == Some(&path) {
+            found_install = true;
+            installed_files = count;
         }
     }
-    Ok((files, package_files))
+    if system == BuildSystem::Conan && runner.install.is_some() && !found_install {
+        return Err("missing exact exported Conan package".into());
+    }
+    Ok((files, installed_files))
 }
 
 fn percent_decode(text: &str) -> Option<String> {
@@ -1429,11 +1452,18 @@ impl<'a> ValidationCache<'a> {
         if self.system == BuildSystem::Conan
             || (self.system == BuildSystem::Meson && self.runner.prepare.is_some())
         {
-            // Conan's output and installation evidence refer to the same
-            // package store. Scan it once and use that digest in both places.
+            // Resolve and scan selected Conan packages once. Reuse the
+            // same digest as the installation evidence.
             let mut dependency_hash = Hash::default();
             let storage = conan_storage(values)?;
-            let inventory = conan_inventory(&mut dependency_hash, &storage);
+            let inventory = conan_inventory(
+                &mut dependency_hash,
+                &storage,
+                self.runner,
+                self.environment,
+                values,
+                self.system,
+            );
             if let Err(err) = &inventory {
                 timing(
                     self.diagnostics,

@@ -23,7 +23,7 @@ pub fn format_elapsed(elapsed: Duration) -> String {
 /// Construct a complete progress line, including its trailing newline.
 pub fn line(message: fmt::Arguments<'_>) -> String {
     let elapsed = START.get_or_init(Instant::now).elapsed();
-    format!("## [BLT] {} {message}\n", format_elapsed(elapsed))
+    format!("[BLT] {} {message}\n", format_elapsed(elapsed))
 }
 
 /// Emit one wrapper progress line to stderr, preserving native stdout.

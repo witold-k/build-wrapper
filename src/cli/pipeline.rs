@@ -107,9 +107,7 @@ fn run_cached_pipeline(
                     ));
                 }
                 if !json {
-                    for stage in &report.stages {
-                        print_stage_result(stage, &runner.project_dir);
-                    }
+                    progress::emit(format_args!("Nothing to do."));
                 }
                 return Ok(report);
             }

@@ -35,7 +35,7 @@ impl Drop for Project {
 fn has_progress(text: &str, message: &str) -> bool {
     text.lines().any(|line| {
         let Some((timestamp, body)) = line
-            .strip_prefix("## [BLT] ")
+            .strip_prefix("[BLT] ")
             .and_then(|line| line.split_once(' '))
         else {
             return false;

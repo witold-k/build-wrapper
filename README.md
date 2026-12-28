@@ -52,13 +52,13 @@ build-wrapper --project /path/to/lean-project --system lean
 In normal CLI mode, child processes inherit stdin, stdout and stderr directly.
 Output is visible as the tool emits it, without buffering, reformatting or
 replaying by the wrapper. Wrapper progress and status messages go to stderr,
-so stdout contains only the tools' stdout. Every `## [BLT]` message carries
+so stdout contains only the tools' stdout. Every `[BLT]` message carries
 a monotonic elapsed timestamp measured from invocation start, for example:
 
 ```text
-## [BLT] 000.0 Build system: Cargo, Environment: Native
-## [BLT] 002.4 Build: Running
-## [BLT] 002.6 Build: Succeeded
+[BLT] 000.0 Build system: Cargo, Environment: Native
+[BLT] 002.4 Build: Running
+[BLT] 002.6 Build: Succeeded
 ```
 
 The format has at least three zero-padded seconds digits and one
@@ -111,8 +111,8 @@ anyb -r --force                # force validation of every discovered project
 anyb --clean -i                # invalidate validation and remove isolated output
 ```
 
-A hit reports the previously executed stages as `Up to date` in live mode or
-`"up_to_date"` in JSON. Optional stages that were skipped remain skipped; a
+A hit reports `Nothing to do.` in live mode and the previously executed stages
+as `"up_to_date"` in JSON. Optional stages that were skipped remain skipped; a
 cache hit does not replay old stdout/stderr. Version-control operations still
 run every time they are requested. Configure-only operations and explicitly
 forced setup (`--setup always`) always execute.
@@ -178,16 +178,20 @@ an unreadable fingerprint is a cache miss. Normal CLI output reports unavailable
 With `--debug`, each cache scan reports separate timings for environment, wrapper identity, toolchain,
 Git state, Cargo metadata and dependency discovery (Cargo only), configuration,
 source files (including sampled/reused counts), build outputs, backend
-dependency stores and installation evidence. Conan's cache index, exported recipes and published package inventories are
-scanned only once per snapshot, even with installation enabled. Transient
-Conan download, source, build and temporary trees are not traversed. A
+dependency stores and installation evidence. Conan resolves the selected host, build and test-package dependency graphs
+locally, using the Conan 2 Python API in the build environment. Only their exact
+recipe and package revisions and the exported project package are inventoried;
+unrelated packages, the global cache index and transient work trees are not
+scanned. If the graph cannot be resolved locally, caching is disabled for that
+run rather than falling back to an unbounded scan. A
 dangling symlink in a published Conan inventory is recorded as such; an
 unreadable inventory fails conservatively with the affected path.
 Output inventories remain conservative: unrelated artifacts in a shared
 target directory can trigger a cache miss. Prefer a per-project output
 directory (for example `-i` for Cargo, CMake or Meson) to avoid this cost.
 Use `--debug` to display cache diagnostics (including hit/miss and phase timings).
-Without it, only normal stage statuses and live cache failures are shown.
+Without it, a cache hit reports a single `Nothing to do.` line after detection
+and any requested version-control operations.
 Debug diagnostics go to stderr, leaving JSON stdout unchanged. Initial configuration or dependency
 lockfile creation can require one additional validation before a receipt is
 reusable. `--clean`, `--mrproper`, custom commands and configure-only runs
