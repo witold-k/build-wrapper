@@ -21,7 +21,9 @@ fn cpp_meson_end_to_end() {
     assert_pass(&second);
     assert_eq!(second.stages[0].status, StageStatus::Skipped);
     project.use_broken_sources("meson");
-    assert_build_fails(&run(&project.0, BuildSystem::Meson));
+    let failed = run(&project.0, BuildSystem::Meson);
+    assert_build_fails(&failed);
+    common::assert_cpp_diagnostic(&project.0, &failed);
 }
 
 #[cfg(unix)]

@@ -3,10 +3,19 @@
 
 //! Monotonic elapsed timestamps for wrapper-owned progress messages.
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 static START: OnceLock<Instant> = OnceLock::new();
+static JSON_PROGRESS: Mutex<Option<String>> = Mutex::new(None);
+
+pub(super) fn begin_json() {
+    *JSON_PROGRESS.lock().unwrap() = Some(String::new());
+}
+
+pub(super) fn take_json() -> String {
+    JSON_PROGRESS.lock().unwrap().take().unwrap_or_default()
+}
 
 /// Start the process-wide progress clock. Repeated calls do not reset it.
 /// Library users may initialize it explicitly before their first operation.
@@ -28,7 +37,13 @@ pub fn line(message: fmt::Arguments<'_>) -> String {
 
 /// Emit one wrapper progress line to stderr, preserving native stdout.
 pub fn emit(message: fmt::Arguments<'_>) {
-    eprint!("{}", line(message));
+    let text = line(message);
+    let mut pending = JSON_PROGRESS.lock().unwrap();
+    if let Some(buffer) = pending.as_mut() {
+        buffer.push_str(&text);
+    } else {
+        eprint!("{text}");
+    }
 }
 
 #[cfg(test)]

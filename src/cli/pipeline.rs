@@ -38,7 +38,7 @@ pub(super) fn run_configure(runner: &BltRunner, output_mode: OutputMode) -> Resu
         .setup
         .as_ref()
         .ok_or("--configure requires a configured setup command")?;
-    let launch_error = |err| {
+    let launch_error = |err: &dyn std::fmt::Display| {
         format!(
             "cannot launch configure command {:?} {:?} in {}: {err}",
             setup.program,
@@ -46,20 +46,27 @@ pub(super) fn run_configure(runner: &BltRunner, output_mode: OutputMode) -> Resu
             project.display()
         )
     };
-    let output =
-        crate::process::execute_with_output(setup, project, output_mode).map_err(launch_error)?;
     if !json {
+        let output = crate::process::execute_with_output(setup, project, output_mode)
+            .map_err(|err| launch_error(&err))?;
         return Ok(output.status.success());
     }
-    let report = serde_json::json!({
-        "command": setup,
-        "exit_code": output.status.code(),
-        "success": output.status.success(),
-        "stdout": String::from_utf8_lossy(&output.stdout),
-        "stderr": String::from_utf8_lossy(&output.stderr),
+    let result = crate::process::execute_stage_with_output(Stage::Setup, setup, project, output_mode);
+    if let Some(error) = &result.error {
+        return Err(launch_error(error));
+    }
+    let mut report = serde_json::json!({
+        "command": result.command,
+        "exit_code": result.exit_code,
+        "success": result.succeeded(),
+        "stdout": result.stdout,
+        "stderr": result.stderr,
     });
+    if !result.diagnostics.is_empty() {
+        report["diagnostics"] = serde_json::to_value(&result.diagnostics).map_err(|err| err.to_string())?;
+    }
     print_json(&report)?;
-    Ok(output.status.success())
+    Ok(result.succeeded())
 }
 
 fn run_cached_pipeline(

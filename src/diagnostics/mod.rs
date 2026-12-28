@@ -5,10 +5,11 @@
 //! Collected from the regular build output; never launches a compiler.
 
 pub(crate) mod cargo;
+pub(crate) mod cpp;
+pub(crate) mod java;
 mod model;
-mod paths;
 
 pub use model::{
     DependencyScope, Diagnostic, DiagnosticDependencies, DiagnosticLanguage, DiagnosticLocation,
-    DiagnosticNote,
+    DiagnosticNote, DiagnosticSymbol,
 };

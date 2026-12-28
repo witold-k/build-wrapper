@@ -130,7 +130,8 @@ pub(crate) fn execute_stage_with_output(
         crate::diagnostics::cargo::json_command(cmd)
     };
     let effective = json_command.as_ref().unwrap_or(cmd);
-    let capture_mode = if json_command.is_some() {
+    let cpp_capture = !mode.is_live() && crate::diagnostics::cpp::captures(stage);
+    let capture_mode = if json_command.is_some() || cpp_capture {
         OutputMode::Capture
     } else {
         mode
@@ -147,10 +148,19 @@ pub(crate) fn execute_stage_with_output(
             },
             command: Some(effective.clone()),
             exit_code: output.status.code(),
-            diagnostics: if json_command.is_some() {
-                crate::diagnostics::cargo::parse(&String::from_utf8_lossy(&output.stdout), cwd, stage)
-            } else {
-                Vec::new()
+            diagnostics: {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let mut diagnostics = if json_command.is_some() {
+                    crate::diagnostics::cargo::parse(effective, &stdout, cwd, stage)
+                } else {
+                    Vec::new()
+                };
+                if cpp_capture {
+                    diagnostics.extend(crate::diagnostics::cpp::parse(effective, cwd, stage, &stdout, &stderr));
+                    diagnostics.extend(crate::diagnostics::java::parse(effective, cwd, stage, &stdout, &stderr));
+                }
+                diagnostics
             },
             stdout: if mode.error_only() {
                 String::new()

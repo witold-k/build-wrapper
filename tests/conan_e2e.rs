@@ -43,5 +43,6 @@ fn conan2_end_to_end() {
     project.use_broken_sources("conan");
     let failed = runner.run().unwrap();
     assert_build_fails(&failed);
+    common::assert_cpp_diagnostic(&project.0, &failed);
     assert_eq!(failed.first_failure().unwrap().stage, Stage::Build);
 }

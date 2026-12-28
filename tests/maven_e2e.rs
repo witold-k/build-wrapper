@@ -22,5 +22,13 @@ fn java_maven_end_to_end() {
             .is_file()
     );
     project.use_broken_sources("maven");
-    assert_build_fails(&run(&project.0, BuildSystem::Maven));
+    let broken = run(&project.0, BuildSystem::Maven);
+    assert_build_fails(&broken);
+    let diagnostic = broken.first_failure().unwrap().diagnostics.iter()
+        .find(|diagnostic| diagnostic.language == build_wrapper::diagnostics::DiagnosticLanguage::Java
+            && diagnostic.severity == "error")
+        .expect("javac diagnostic missing");
+    assert_eq!(diagnostic.file, Some(project.0.join("src/main/java/example/Main.java").canonicalize().unwrap()));
+    assert!(diagnostic.line.is_some());
+    assert!(!diagnostic.dependencies.complete);
 }

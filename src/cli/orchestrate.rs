@@ -1,16 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use super::args::{Options, usage};
+use super::args::Options;
 use super::{maintenance, pipeline, plan, recursive, report};
 use crate::MuxSystem;
-use std::env;
 
-pub(super) fn run(clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
-    let Some(mut options) = Options::parse(env::args().skip(1))? else {
-        print!("{}", usage());
-        return Ok(true);
-    };
+pub(super) fn run(mut options: Options, clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
     if options.clipboard_only {
         let mux = options
             .mux_system_name

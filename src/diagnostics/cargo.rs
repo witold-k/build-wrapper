@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use super::paths;
-use super::{Diagnostic, DiagnosticLanguage, DiagnosticLocation, DiagnosticNote};
+use super::{Diagnostic, DiagnosticLanguage, DiagnosticLocation, DiagnosticNote, DiagnosticSymbol};
+use symbol_to_source_resolver::source_inventory::{SourceInventory, resolve_cargo_path, resolve_cargo_target};
+use std::collections::BTreeSet;
+use symbol_to_source_resolver::cargo_rust::RustSourceRoot;
 use crate::{CommandSpec, Stage};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -117,7 +119,7 @@ struct Context<'a> {
 impl Context<'_> {
     fn locations(&self, spans: Vec<Span>) -> Vec<DiagnosticLocation> {
         spans.into_iter().map(|span| DiagnosticLocation {
-            file: paths::resolve(&span.file_name, self.cwd, self.manifest, self.target),
+            file: resolve_cargo_path(&span.file_name, self.cwd, self.manifest, self.target),
             reported_file: span.file_name,
             line: span.line_start,
             column: span.column_start,
@@ -142,8 +144,10 @@ impl Context<'_> {
 /// Cargo emits one JSON object per line, intermixed with ordinary test output.
 /// Ignore unrelated events and invalid lines; never turn parsing into a
 /// build failure or substitute a guessed location.
-pub(crate) fn parse(stdout: &str, cwd: &Path, stage: Stage) -> Vec<Diagnostic> {
-    stdout.lines().filter_map(|line| {
+pub(crate) fn parse(command: &CommandSpec, stdout: &str, cwd: &Path, stage: Stage) -> Vec<Diagnostic> {
+    let mut roots = Vec::new();
+    let mut units = Vec::new();
+    let mut result: Vec<_> = stdout.lines().filter_map(|line| {
         let message: Message = serde_json::from_str(line).ok()?;
         if message.reason != "compiler-message" {
             return None;
@@ -155,6 +159,13 @@ pub(crate) fn parse(stdout: &str, cwd: &Path, stage: Stage) -> Vec<Diagnostic> {
             target: message.target.as_ref().map(|t| t.src_path.as_path()),
         };
         let locations = context.locations(diagnostic.spans);
+        let unit = message.target.as_ref().and_then(|target| resolve_cargo_target(&target.src_path));
+        if let Some(unit) = &unit
+            && let Some(target) = &message.target
+        {
+            roots.push(RustSourceRoot { path: unit.clone(), crate_name: target.name.clone() });
+        }
+        units.push(unit);
         let primary = locations.iter().find(|location| location.primary);
         Some(Diagnostic {
             stage,
@@ -170,11 +181,58 @@ pub(crate) fn parse(stdout: &str, cwd: &Path, stage: Stage) -> Vec<Diagnostic> {
             children: diagnostic.children.into_iter().map(|child| context.note(child)).collect(),
             // rustc's diagnostic events do not describe file dependencies.
             dependencies: Default::default(),
+            symbols: Vec::new(),
             package_id: message.package_id,
             target: message.target.map(|target| target.name),
             rendered: diagnostic.rendered,
         })
-    }).collect()
+    }).collect();
+    enrich(command, cwd, stdout, &mut result, roots, units);
+    result
+}
+
+fn rust_symbol(message: &str) -> Option<String> {
+    if !["cannot find", "unresolved import", "undeclared", "no method named", "no associated item named", "no field", "failed to resolve"].iter().any(|marker| message.contains(marker)) {
+        return None;
+    }
+    let (_, tail) = message.split_once('`')?;
+    let (name, _) = tail.split_once('`')?;
+    let name = name.trim_start_matches("crate::").trim_start_matches("::");
+    if name.len() > 256 || !name.split("::").all(|part| {
+        let mut chars = part.chars();
+        chars.next().is_some_and(|ch| ch == '_' || ch.is_alphabetic())
+            && chars.all(|ch| ch == '_' || ch.is_alphanumeric())
+    }) { return None; }
+    Some(name.to_owned())
+}
+
+fn enrich(command: &CommandSpec, cwd: &Path, stdout: &str, diagnostics: &mut [Diagnostic], roots: Vec<RustSourceRoot>, units: Vec<Option<PathBuf>>) {
+    let queries: BTreeSet<_> = diagnostics.iter().filter(|d| d.severity == "error")
+        .filter_map(|d| rust_symbol(&d.message)).collect();
+    let unit_set: BTreeSet<_> = diagnostics.iter().zip(&units).filter(|(d, _)| d.severity == "error")
+        .filter_map(|(_, unit)| unit.clone()).collect();
+    if queries.is_empty() && unit_set.is_empty() { return; }
+    // Cargo already reported the crate roots. Never invoke cargo metadata or
+    // cargo-expand for diagnostics; include bounded local source directories.
+    let inventory = SourceInventory::discover_with_rust_roots(cwd, &command.args, stdout, "", &roots);
+    let dependencies = inventory.rust_dependencies(&unit_set);
+    for (diagnostic, unit) in diagnostics.iter_mut().zip(units) {
+        if let Some(unit) = unit
+            && let Some(dependencies) = dependencies.get(&unit)
+        {
+            diagnostic.dependencies = dependencies.clone();
+        }
+    }
+    if queries.is_empty() { return; }
+    let preferred = diagnostics.iter().flat_map(|d| d.file.iter().chain(&d.dependencies.transitive))
+        .cloned().chain(roots.iter().map(|root| root.path.clone())).collect();
+    let matches = inventory.resolve_symbols(DiagnosticLanguage::Rust, preferred, &queries, roots);
+    for d in diagnostics.iter_mut().filter(|d| d.severity == "error") {
+        if let Some(name) = rust_symbol(&d.message) {
+            let candidate_files = matches.get(&name).cloned().unwrap_or_default();
+            d.symbols.push(DiagnosticSymbol { name, candidate_files });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -218,7 +276,7 @@ ordinary output
 {"reason":"compiler-artifact"}
 {"reason":"compiler-message","message":{"level":"error","message":"failure","code":{"code":"E0000"},"spans":[{"file_name":"<generated>","line_start":2,"column_start":3,"line_end":2,"column_end":4,"is_primary":true}],"children":[{"level":"help","message":"use another value"}]}}
 "#;
-        let diagnostics = parse(input, Path::new("."), Stage::Build);
+        let diagnostics = parse(&CommandSpec::new("cargo"), input, Path::new("."), Stage::Build);
         assert_eq!(diagnostics.len(), 1);
         let diagnostic = &diagnostics[0];
         assert_eq!(diagnostic.code.as_deref(), Some("E0000"));

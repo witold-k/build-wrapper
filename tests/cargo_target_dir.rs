@@ -175,7 +175,9 @@ fn malformed_metadata_fails_without_building_or_guessing_target() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("target_directory"));
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(value["error"].as_str().unwrap().contains("target_directory"));
     assert!(!workspace.0.join("member/unexpected").exists());
 }
 

@@ -109,10 +109,10 @@ OPTIONS:
         Discard child stdout; keep stderr and stage status. With --json, retain the report.
 
     --debug
-        Show detailed validation-cache diagnostics on stderr.
+        Show detailed validation-cache diagnostics (in the JSON debug field with --json).
 
     --json
-        Emit a JSON report instead of human-readable output.
+        Emit only one JSON document, including errors and optional debug output.
         Recursive mode emits one aggregate report.
 
 RECURSIVE MODE:

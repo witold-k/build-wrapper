@@ -137,3 +137,20 @@ pub fn assert_build_fails(report: &build_wrapper::RunReport) {
         StageStatus::NotRun
     );
 }
+
+#[allow(dead_code)]
+pub fn assert_cpp_diagnostic(project: &Path, report: &build_wrapper::RunReport) {
+    use build_wrapper::diagnostics::{DependencyScope, DiagnosticLanguage};
+    let failure = report.first_failure().unwrap();
+    let diagnostic = failure.diagnostics.iter().find(|d| d.severity == "error" && d.message.contains("this_is_not_valid_cpp"))
+        .unwrap_or_else(|| panic!("missing C++ diagnostic: {failure:#?}"));
+    assert_eq!(diagnostic.language, DiagnosticLanguage::Cpp);
+    assert_eq!(diagnostic.file, Some(project.join("main.cpp").canonicalize().unwrap()));
+    assert_eq!(diagnostic.line, Some(2));
+    assert_eq!(diagnostic.dependencies.scope, DependencyScope::CompilationUnit, "{diagnostic:#?}");
+    assert!(!diagnostic.dependencies.complete);
+    assert!(diagnostic.dependencies.direct.is_empty());
+    assert!(diagnostic.dependencies.transitive.contains(&project.join("common.hpp").canonicalize().unwrap()));
+    assert!(diagnostic.dependencies.transitive.contains(&project.join("nested.hpp").canonicalize().unwrap()));
+    assert!(!diagnostic.dependencies.evidence.is_empty());
+}

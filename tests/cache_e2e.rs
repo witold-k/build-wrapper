@@ -127,7 +127,14 @@ impl Drop for Fixture {
     }
 }
 
+fn json_debug(output: &Output) -> String {
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    value["debug"].as_str().unwrap_or_default().to_owned()
+}
+
 fn report(output: Output, success: bool) -> RunReport {
+    assert!(output.stderr.is_empty(), "{output:?}");
     assert_eq!(output.status.success(), success, "{output:?}");
     serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"))
 }
@@ -801,7 +808,7 @@ esac"#);
     let args = ["--install"];
     let run_debug = |extra: &[&str]| {
         let output = f.command().arg("--debug").args(args).args(extra).output().unwrap();
-        let diagnostics = String::from_utf8_lossy(&output.stderr).into_owned();
+        let diagnostics = json_debug(&output);
         assert_executed(report(output, true));
         diagnostics
     };
@@ -881,7 +888,7 @@ exec "$REAL_CARGO" "$@"
             .args(["--update", "--install", "--cb", "--mux-system", "tmux"])
             .output()
             .unwrap();
-        let diagnostics = String::from_utf8_lossy(&output.stderr).into_owned();
+        let diagnostics = json_debug(&output);
         (report(output, true), diagnostics)
     };
     let (first, diagnostics) = run();
@@ -977,7 +984,7 @@ fn cargo_workspace_only_scans_selected_dependency_graph() {
     )
     .unwrap();
     let output = f.command().arg("--debug").output().unwrap();
-    let diagnostics = String::from_utf8_lossy(&output.stderr).into_owned();
+    let diagnostics = json_debug(&output);
     assert!(
         diagnostics.contains("Cargo dependencies: 2/3 packages"),
         "{diagnostics}"
@@ -1031,7 +1038,11 @@ fn cache_diagnostics_are_opt_in_without_invalidating_receipts() {
             }
             let output = cmd.output().unwrap();
             assert!(output.status.success(), "{output:?}");
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = if json {
+                json_debug(&output)
+            } else {
+                String::from_utf8_lossy(&output.stderr).into_owned()
+            };
             assert_eq!(
                 stderr.contains("Cache: Opening validation state"),
                 debug,
@@ -1076,7 +1087,7 @@ fn persists_sample_memo_and_displays_backend_phase_timings() {
     let memo = f.receipt().with_file_name("samples-v1.json");
     assert!(memo.is_file());
     let o = f.command().arg("--debug").output().unwrap();
-    let diagnostics = String::from_utf8_lossy(&o.stderr).into_owned();
+    let diagnostics = json_debug(&o);
     for label in [
         "Effective environment",
         "Wrapper identity",
@@ -1153,7 +1164,7 @@ esac"#,
     );
     let args = ["--install"];
     let result = f.command().arg("--debug").args(args).output().unwrap();
-    let diagnostics = String::from_utf8_lossy(&result.stderr).into_owned();
+    let diagnostics = json_debug(&result);
     assert_executed(report(result, true));
     assert!(f.receipt().is_file(), "{diagnostics}");
     assert!(
@@ -1216,6 +1227,7 @@ fn cargo_structured_errors_survive_erroronly_without_additional_commands() {
     let f = Fixture::new();
     f.file("Cargo.toml", "[package]\nname='diagnostic-stub'\nversion='0.1.0'\n");
     f.file("src/lib.rs", "broken\n");
+    f.file("src/other.rs", "pub const missing_symbol: i32 = 1;\n");
     let metadata = serde_json::json!({
         "target_directory": f.project.join("target"),
         "workspace_root": f.project,
@@ -1227,7 +1239,7 @@ fn cargo_structured_errors_survive_erroronly_without_additional_commands() {
         "manifest_path": f.project.join("Cargo.toml"),
         "target": {"name": "diagnostic-stub", "src_path": f.project.join("src/lib.rs")},
         "message": {
-            "message": "broken source", "level": "error", "code": {"code": "E0000"},
+            "message": "cannot find value `missing_symbol` in this scope", "level": "error", "code": {"code": "E0425"},
             "spans": [{
                 "file_name": "src/lib.rs", "line_start": 1, "column_start": 1,
                 "line_end": 1, "column_end": 7, "is_primary": true
@@ -1243,6 +1255,8 @@ metadata) printf '%s\n' '{metadata}'; exit 0;;
 esac
 echo "$1" >> "$CALLS"
 case " $* " in *" --message-format=json "*) ;; *) exit 90;; esac
+mkdir -p target
+printf 'target/file.o: %s/src/lib.rs %s/src/other.rs\n' "$PWD" "$PWD" > target/file.d
 printf '%s\n' '{event}'
 echo ordinary-stderr >&2
 exit 1"#));
@@ -1255,9 +1269,38 @@ exit 1"#));
     assert_eq!(failure.diagnostics.len(), 1);
     let diagnostic = &failure.diagnostics[0];
     assert_eq!(diagnostic.file, Some(f.project.join("src/lib.rs")));
-    assert_eq!(diagnostic.code.as_deref(), Some("E0000"));
+    assert_eq!(diagnostic.code.as_deref(), Some("E0425"));
+    assert_eq!(diagnostic.symbols[0].name, "missing_symbol");
+    assert_eq!(diagnostic.symbols[0].candidate_files, vec![f.project.join("src/other.rs")]);
+    assert_eq!(diagnostic.dependencies.transitive, vec![f.project.join("src/other.rs")]);
     assert!(!diagnostic.dependencies.complete);
     assert_eq!(f.calls(), "build\n");
     assert_eq!(status(&result, Stage::Test), StageStatus::NotRun);
     assert!(!f.receipt().exists());
+}
+
+#[test]
+fn cpp_warnings_are_not_replayed_or_rebuilt_on_cache_hit() {
+    let f = Fixture::new();
+    f.file("Makefile", "all:\n");
+    f.file("main.c", "int main(void) { return 0; }\n");
+    f.file("include.h", "");
+    f.tool("make", r#"
+echo make >> "$CALLS"
+mkdir -p build
+echo 'build/main.o: main.c include.h' > build/main.d
+echo 'main.c:1:1: warning: test warning [-Wunused]' 
+echo artifact > build/main.o
+"#);
+    let first = f.run(&[]);
+    let build = first.stages.iter().find(|stage| stage.stage == Stage::Build).unwrap();
+    assert_eq!(build.diagnostics.len(), 1);
+    assert_eq!(build.diagnostics[0].file, Some(f.project.join("main.c")));
+    assert_eq!(build.diagnostics[0].dependencies.transitive, vec![f.project.join("include.h")]);
+    assert!(f.receipt().is_file());
+    let calls = f.calls();
+    let result = report(f.command().args(["--debug", "--erroronly"]).output().unwrap(), true);
+    assert_eq!(status(&result, Stage::Build), StageStatus::UpToDate);
+    assert!(result.stages.iter().all(|stage| stage.diagnostics.is_empty()));
+    assert_eq!(f.calls(), calls);
 }

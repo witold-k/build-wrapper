@@ -76,7 +76,10 @@ anyb --force --erroronly
 anyb --force --erroronly --json
 ```
 
-With `--json`, the structured JSON report is still emitted to stdout, but
+With `--json`, stdout contains exactly one single-line JSON document and stderr is empty.
+Configuration errors, clipboard errors and debug/progress information are
+included in that document (`error`, `clipboard_error`, `debug`).
+The structured JSON report is still emitted to stdout, but
 child stdout fields are empty. Internal metadata queries retain their stdout
 for parsing; structured compiler diagnostics are retained even when child stdout
 is discarded. `--cb` still copies the entire multiplexer scrollback.
@@ -92,8 +95,7 @@ build-wrapper --project . --json
 Captured Cargo build, check, Clippy, test and rustc stages request Cargo's
 native JSON messages in the existing command, including when using Pixi.
 Live output, explicit non-JSON compiler formats and Cargo install (which
-does not support this option) remain unchanged. No additional compiler
-invocation or dependency scan is performed.
+does not support this option) remain unchanged. No additional compiler invocation is performed.
 
 A stage with compiler messages has an additive `diagnostics` array. The
 existing `stdout`, `stderr`, exit status and error fields remain available
@@ -106,9 +108,64 @@ reported by the compiler may refer to remapped or unavailable source files.
 
 The shared `dependencies` object records scope, direct and transitive paths,
 and completeness. Rust compiler messages do not provide a file dependency
-graph, so the current adapter explicitly reports `scope: "unavailable"`
-and `complete: false`, not a claim of zero dependencies. Other language
-adapters can populate this shared model later.
+graph. Existing dep-info records with an absolute, matching crate root may
+provide a flat compilation-unit dependency list; otherwise the scope is
+unavailable. Rust dependency completeness is always false.
+
+Java diagnostics recognize Maven's `file.java:[line,column]` and plain
+javac's `file.java:line: error:` messages on either captured stream,
+including forwarded Meson/Make/other backend output. Symbol and location
+notes are retained. The resolver also follows uniquely resolved explicit Java imports through local
+source files and provides partial direct and transitive paths (`scope: "file"`).
+Wildcard package imports, implicit types, generated and external dependencies
+are not fully captured; missing evidence remains unavailable.
+
+Rust and Java unresolved symbols are resolved in a bounded source inventory
+using the same pinned symbol resolver, without Cargo metadata, cargo-expand,
+Maven queries or compilation. Java includes nonstandard source roots within
+the inventory. Candidate files are syntactic matches, not proof of binding,
+and may be incomplete for generated or external sources.
+
+C/C++ diagnostics use the existing GCC/Clang-style source-located messages
+from either subprocess stream, regardless of the build system (including
+Meson, CMake, Conan, Make, Just, BitBake, Maven native builds, Cargo native
+build scripts, Lake and custom commands). ANSI colors and common build-tool
+prefixes are handled; unresolved or ambiguous source paths remain null.
+An ambiguous C-compatible header uses language `c_or_cpp`. Where the
+compiler is not identifiable from its output or executable, the compiler
+is labeled `gcc_or_clang`. A missing column is null at the diagnostic level
+and zero in the location record.
+
+All filesystem discovery, symbol resolution and dependency analysis live in
+`symbol_to_source_resolver`; build-wrapper only parses compiler messages,
+passes the observed command and context, and serializes the results.
+
+When diagnostics occur, bounded read-only discovery in the project and
+observed/selected build directories looks for existing Make-style `.d`
+files, Ninja v4 `.ninja_deps` logs and compilation-database working
+directories. Matching dependency records provide absolute paths in
+`dependencies.transitive`, with `scope: "compilation_unit"`, the
+`compilation_unit` source path and the contributing `evidence` files.
+They are flat dependency records, not direct include edges: `direct` is
+empty, and `complete` remains false because records can be stale, omit
+system headers, or originate from an earlier successful build. Conflicting
+records are not combined. A header diagnostic only uses a translation
+unit identified by its include stack, not arbitrary objects that include it.
+No compiler flags, build commands, configuration, or cache receipts are
+changed to obtain diagnostics. Missing records (including first-build
+failures, inaccessible external recipe directories or unsupported
+dependency formats) leave dependency scope unavailable. No additional
+compiler, configure, dependency-generation, or build subprocess is run.
+For compiler messages naming unresolved symbols and GNU-style undefined
+link references, the existing source inventory and observed dependency
+paths are passed to the pinned
+[`symbol_to_source_resolver`](https://github.com/witold-k/symbol_to_source_resolver)
+library. The `symbols` array contains each queried name and absolute
+`candidate_files`. This is bounded, batched, syntactic lookup, not verified
+name binding or overload resolution; candidates never replace the actual
+diagnostic file and never count as dependencies. No compilation database
+is required and no compiler or build subprocess is called by the resolver.
+Live output retains its existing behavior.
 
 The JSON option is applied only to the actual subprocess, never to the
 cached pipeline commands. Cache hits do not execute or replay diagnostics;
@@ -223,7 +280,7 @@ directory (for example `-i` for Cargo, CMake or Meson) to avoid this cost.
 Use `--debug` to display cache diagnostics (including hit/miss and phase timings).
 Without it, a cache hit reports a single `Nothing to do.` line after detection
 and any requested version-control operations.
-Debug diagnostics go to stderr, leaving JSON stdout unchanged. On a Conan
+Debug diagnostics go to stderr in live mode and to the top-level `debug` field with `--json`. On a Conan
 cache miss the profile and local remote configuration are initialized before
 fingerprinting the inputs to recipe export, setup, build and test. Genuine
 changes during execution still prevent saving the receipt; `--debug` identifies
@@ -848,9 +905,9 @@ build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
 | `--configure-arg ARG` | Append one setup argument; repeat as needed |
 | `--configure` | Run setup only; use `-- ARGS...` for passthrough |
 | `--commands FILE.json` | Replace the detected command profile with JSON |
-| `--debug` | Show detailed validation-cache diagnostics on stderr |
-| `--erroronly` | Suppress subprocess stdout; retain stderr and stage status (also with `--json`) |
-| `--json` | Emit machine-readable results |
+| `--debug` | Show detailed validation-cache diagnostics on stderr (in `debug` with `--json`) |
+| `--erroronly` | Suppress subprocess stdout; retain stderr, structured diagnostics and stage status (also with `--json`) |
+| `--json` | Emit exactly one machine-readable JSON document; no separate stderr output |
 | `--help`, `-h` | Display usage |
 
 Exit codes: **0** success, **1** a pipeline stage returned failure, **2** a wrapper configuration or launch error.

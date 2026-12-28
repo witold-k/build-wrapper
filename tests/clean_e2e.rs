@@ -307,7 +307,9 @@ fn refuses_clean_of_git_tracked_output_directory() {
     f.tool("cargo", "exit 98");
     let output = f.run(&["--target", "custom"]);
     assert_eq!(output.status.code(), Some(2), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Git-tracked files"));
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(value["error"].as_str().unwrap().contains("Git-tracked files"));
     assert!(f.project.join("custom/tracked.txt").is_file());
 }
 

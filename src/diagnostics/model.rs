@@ -5,34 +5,10 @@ use crate::Stage;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiagnosticLanguage {
-    Rust,
-    C,
-    Cpp,
-    Java,
-}
-
-/// The granularity of dependency evidence, not the diagnostic location.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DependencyScope {
-    #[default]
-    Unavailable,
-    File,
-    CompilationUnit,
-}
-
-/// All entries are absolute paths. Empty and incomplete does not mean that
-/// the source has no dependencies.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct DiagnosticDependencies {
-    pub scope: DependencyScope,
-    pub complete: bool,
-    pub direct: Vec<PathBuf>,
-    pub transitive: Vec<PathBuf>,
-}
+// Keep the public diagnostic schema compatible; the resolver owns these types.
+pub use symbol_to_source_resolver::source_inventory::{
+    DependencyScope, FileDependencies as DiagnosticDependencies, SourceLanguage as DiagnosticLanguage,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DiagnosticLocation {
@@ -56,6 +32,13 @@ pub struct DiagnosticNote {
     pub children: Vec<DiagnosticNote>,
 }
 
+/// Syntactic symbol lookup results, not verified language-level bindings.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DiagnosticSymbol {
+    pub name: String,
+    pub candidate_files: Vec<PathBuf>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub stage: Stage,
@@ -70,6 +53,8 @@ pub struct Diagnostic {
     pub locations: Vec<DiagnosticLocation>,
     pub children: Vec<DiagnosticNote>,
     pub dependencies: DiagnosticDependencies,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbols: Vec<DiagnosticSymbol>,
     pub package_id: Option<String>,
     pub target: Option<String>,
     pub rendered: Option<String>,

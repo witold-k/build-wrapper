@@ -5,12 +5,20 @@ use super::progress;
 use crate::{BuildSystem, ExecutionEnvironment, RunReport, StageStatus};
 use std::path::Path;
 
+// Defer the single JSON document until the CLI knows the final status
+// (including clipboard errors). No progress text is emitted separately.
+thread_local! {
+    static REPORT: std::cell::RefCell<Option<serde_json::Value>> = const { std::cell::RefCell::new(None) };
+}
+
 pub(super) fn print_json(value: &impl serde::Serialize) -> Result<(), String> {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(value).map_err(|err| err.to_string())?
-    );
+    let value = serde_json::to_value(value).map_err(|err| err.to_string())?;
+    REPORT.with(|report| *report.borrow_mut() = Some(value));
     Ok(())
+}
+
+pub(super) fn take_json() -> Option<serde_json::Value> {
+    REPORT.with(|report| report.take())
 }
 
 pub(super) fn finish(report: &RunReport, json: bool) -> Result<bool, String> {

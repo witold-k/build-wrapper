@@ -20,5 +20,7 @@ fn cpp_cmake_end_to_end() {
     assert_pass(&second);
     assert_eq!(second.stages[0].status, StageStatus::Skipped);
     project.use_broken_sources("cmake");
-    assert_build_fails(&run(&project.0, BuildSystem::Cmake));
+    let failed = run(&project.0, BuildSystem::Cmake);
+    assert_build_fails(&failed);
+    common::assert_cpp_diagnostic(&project.0, &failed);
 }
