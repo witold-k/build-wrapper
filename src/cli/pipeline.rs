@@ -7,7 +7,7 @@ use super::plan::BuildPlan;
 use super::progress;
 use super::report::{print_json, print_stage_result};
 use crate::process::OutputMode;
-use crate::{BltRunner, BuildSystem, ExecutionEnvironment, RunReport};
+use crate::{BltRunner, BuildSystem, ExecutionEnvironment, RunReport, Stage};
 use std::path::Path;
 
 pub(super) fn execute(plan: &BuildPlan, options: &Options) -> Result<RunReport, String> {
@@ -121,24 +121,50 @@ fn run_cached_pipeline(
     cache
         .clear()
         .map_err(|err| format!("cannot invalidate validation receipt: {err}"))?;
-    let before = match before {
-        Some(input) => Ok(input),
-        None => {
-            if diagnostics {
-                progress::emit(format_args!("Cache: Fingerprinting build inputs"));
+    // Conan profile checking/detection and lazy config initialization can
+    // change the effective local configuration before any build occurs.
+    // Take the authoritative baseline after these bootstrap stages, but
+    // before recipe exports, dependency preparation, setup or compilation.
+    let defer_conan_inputs = runner.profile_check.is_some()
+        && (system == BuildSystem::Conan || runner.prepare.is_some());
+    let mut before = if defer_conan_inputs {
+        None
+    } else {
+        Some(match before {
+            Some(input) => Ok(input),
+            None => {
+                if diagnostics {
+                    progress::emit(format_args!("Cache: Fingerprinting build inputs"));
+                }
+                cache.input_before()
             }
-            cache.input_before()
-        }
+        })
     };
-    if let Err(err) = &before
+    if let Some(Err(err)) = &before
         && (!json || diagnostics)
     {
         progress::emit(format_args!("Cache input unavailable: {err}"));
     }
-    let report =
-        run_pipeline(runner, &runner.project_dir, output_mode).map_err(|err| err.to_string())?;
+    let report = run_pipeline_with(runner, &runner.project_dir, output_mode, |stage| {
+        if defer_conan_inputs
+            && before.is_none()
+            && !matches!(stage, Stage::ProfileCheck | Stage::ProfileDetect)
+        {
+            if diagnostics {
+                progress::emit(format_args!("Cache: Fingerprinting build inputs after Conan bootstrap"));
+            }
+            let input = cache.input_after_conan_bootstrap();
+            if let Err(err) = &input
+                && (!json || diagnostics)
+            {
+                progress::emit(format_args!("Cache input unavailable: {err}"));
+            }
+            before = Some(input);
+        }
+    })
+    .map_err(|err| err.to_string())?;
     if report.succeeded()
-        && let Ok(before) = before
+        && let Some(Ok(before)) = before
     {
         if diagnostics {
             progress::emit(format_args!("Cache: Fingerprinting validated outputs"));
@@ -159,9 +185,19 @@ fn run_pipeline(
     project: &Path,
     mode: OutputMode,
 ) -> Result<crate::RunReport, crate::BuildError> {
+    run_pipeline_with(runner, project, mode, |_| {})
+}
+
+fn run_pipeline_with(
+    runner: &BltRunner,
+    project: &Path,
+    mode: OutputMode,
+    mut before_stage: impl FnMut(Stage),
+) -> Result<crate::RunReport, crate::BuildError> {
     runner.run_with_output_mode(
         mode,
         |stage| {
+            before_stage(stage);
             if mode.is_live() {
                 progress::emit(format_args!("{stage:?}: Running"));
             }

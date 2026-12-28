@@ -83,7 +83,7 @@ fn sample(reader: &mut (impl Read + Seek), len: u64) -> io::Result<[u8; 32]> {
     Ok(hash.finalize().into())
 }
 
-/// A full digest is reserved for the running wrapper's own version identity.
+/// Exact content identity for the wrapper executable and declarative config.
 /// Self-installation can replace its file with an identical executable, so
 /// metadata cannot be substituted for an exact executable content identity.
 pub(crate) fn full_file_hash(path: &Path) -> io::Result<[u8; 32]> {
@@ -181,6 +181,8 @@ impl FileStamp {
 struct SampleRecord {
     stamp: FileStamp,
     digest: [u8; 32],
+    #[serde(default)]
+    full: bool,
     #[serde(skip)]
     used: bool,
 }
@@ -195,18 +197,25 @@ pub(crate) struct SampleCache {
 }
 
 impl SampleCache {
-    fn sample(&mut self, path: &Path, metadata: &fs::Metadata) -> Fallible<[u8; 32]> {
+    fn sample(&mut self, path: &Path, metadata: &fs::Metadata, full: bool) -> Fallible<[u8; 32]> {
         let stamp = FileStamp::new(metadata)?;
         if path.to_str().is_some()
             && stamp.reusable()
             && let Some(record) = self.entries.get_mut(path)
             && record.stamp == stamp
+            && record.full == full
         {
             record.used = true;
             self.reused += 1;
             return Ok(record.digest);
         }
-        let digest = sampled_file_hash_with_metadata(path, metadata)?;
+        let digest = if full {
+            let digest = full_file_hash(path)?;
+            verify_same_file(metadata, &fs::metadata(path)?)?;
+            digest
+        } else {
+            sampled_file_hash_with_metadata(path, metadata)?
+        };
         self.read += 1;
         if path.to_str().is_some() {
             self.entries.insert(
@@ -214,11 +223,30 @@ impl SampleCache {
                 SampleRecord {
                     stamp,
                     digest,
+                    full,
                     used: true,
                 },
             );
         }
         Ok(digest)
+    }
+
+    pub(crate) fn begin_scan(&mut self) {
+        for record in self.entries.values_mut() {
+            record.used = false;
+        }
+    }
+
+    pub(crate) fn diagnostic_files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        self.entries
+            .iter()
+            .filter(|(_, record)| record.used)
+            .filter_map(|(path, record)| {
+                serde_json::to_vec(&(&record.stamp, &record.digest))
+                    .ok()
+                    .map(|value| (path.clone(), value))
+            })
+            .collect()
     }
 
     pub(crate) fn prune(&mut self) {
@@ -230,6 +258,7 @@ impl SampleCache {
 pub(crate) struct Fingerprint<'a> {
     digest: Sha256,
     samples: Option<&'a RefCell<SampleCache>>,
+    exact_config: bool,
 }
 impl<'a> Fingerprint<'a> {
     pub(crate) fn with_samples(samples: &'a RefCell<SampleCache>) -> Self {
@@ -237,6 +266,21 @@ impl<'a> Fingerprint<'a> {
             samples: Some(samples),
             ..Self::default()
         }
+    }
+
+    /// Declarative package/configuration inventories depend on exact content
+    /// and permissions, not on timestamps of files rewritten identically.
+    /// Source and tool fingerprints retain the normal metadata checks.
+    pub(crate) fn exact_configuration<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = self.exact_config;
+        self.exact_config = true;
+        let result = f(self);
+        self.exact_config = previous;
+        result
+    }
+
+    pub(crate) fn checkpoint(&self) -> String {
+        hex_digest(&self.digest.clone().finalize())
     }
 
     pub(crate) fn bytes(&mut self, value: &[u8]) {
@@ -290,10 +334,27 @@ impl<'a> Fingerprint<'a> {
         if !metadata.is_file() {
             return Err("not a regular file".into());
         }
+        if self.exact_config && content {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                self.bytes(&metadata.mode().to_le_bytes());
+            }
+            let digest = match self.samples {
+                Some(samples) => samples.borrow_mut().sample(path, metadata, true)?,
+                None => {
+                    let digest = full_file_hash(path)?;
+                    verify_same_file(metadata, &fs::metadata(path)?)?;
+                    digest
+                }
+            };
+            self.bytes(&digest);
+            return Ok(());
+        }
         self.stamp(metadata)?;
         if content {
             let digest = match self.samples {
-                Some(samples) => samples.borrow_mut().sample(path, metadata)?,
+                Some(samples) => samples.borrow_mut().sample(path, metadata, false)?,
                 None => sampled_file_hash_with_metadata(path, metadata)?,
             };
             self.bytes(&digest);

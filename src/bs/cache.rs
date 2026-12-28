@@ -19,7 +19,7 @@ use std::time::Instant;
 
 const CACHE_DIR: &str = ".build-wrapper-cache";
 const STATE: &str = "state.json";
-const SCHEMA: u32 = 7;
+const SCHEMA: u32 = 8;
 const SAMPLES: &str = "samples-v1.json";
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
@@ -845,6 +845,44 @@ struct Receipt {
     stages: Vec<(Stage, StageStatus)>,
 }
 
+#[derive(Default)]
+struct InputDetails {
+    checkpoints: Vec<(&'static str, String)>,
+    environment: BTreeMap<String, String>,
+    files: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+impl InputDetails {
+    fn checkpoint(&mut self, enabled: bool, label: &'static str, hash: &Hash) {
+        if enabled {
+            self.checkpoints.push((label, hash.checkpoint()));
+        }
+    }
+
+    fn changes(&self, after: &Self) -> String {
+        let phase = self.checkpoints.iter().zip(&after.checkpoints)
+            .find_map(|((label, a), (_, b))| (a != b).then_some(*label))
+            .unwrap_or("unknown input");
+        let mut changes = vec![format!("first differing section: {phase}")];
+        let keys: BTreeSet<_> = self.environment.keys().chain(after.environment.keys()).collect();
+        let vars: Vec<_> = keys.into_iter()
+            .filter(|key| self.environment.get(*key) != after.environment.get(*key))
+            .map(String::as_str).collect();
+        if !vars.is_empty() {
+            changes.push(format!("environment variables: {}", vars.join(", ")));
+        }
+        let paths: BTreeSet<_> = self.files.keys().chain(after.files.keys()).collect();
+        let files: Vec<_> = paths.into_iter()
+            .filter(|path| self.files.get(*path) != after.files.get(*path))
+            .map(|path| path.display().to_string()).collect();
+        if !files.is_empty() {
+            changes.push(format!("file stamps or contents changed ({}): {}",
+                files.len(), files.iter().take(8).cloned().collect::<Vec<_>>().join(", ")));
+        }
+        changes.join("; ")
+    }
+}
+
 pub struct ValidationCache<'a> {
     runner: &'a BltRunner,
     system: BuildSystem,
@@ -852,6 +890,7 @@ pub struct ValidationCache<'a> {
     environment: &'a ExecutionEnvironment,
     state: PathBuf,
     samples: RefCell<SampleCache>,
+    input_details: RefCell<Option<InputDetails>>,
     diagnostics: bool,
     _lock: File,
 }
@@ -1109,6 +1148,7 @@ impl<'a> ValidationCache<'a> {
             target,
             environment,
             samples: RefCell::new(load_samples(&state)),
+            input_details: RefCell::new(None),
             diagnostics: false,
             state,
             _lock: lock,
@@ -1129,6 +1169,9 @@ impl<'a> ValidationCache<'a> {
         vec![self.target.clone()]
     }
     fn inputs(&self) -> Fallible<(String, Env)> {
+        self.input_details.replace(None);
+        self.samples.borrow_mut().begin_scan();
+        let mut details = InputDetails::default();
         let project = &self.runner.project_dir;
         if self.system == BuildSystem::Cargo {
             let manifest: toml::Value =
@@ -1185,8 +1228,14 @@ impl<'a> ValidationCache<'a> {
             ) {
                 hash.bytes(key.as_bytes());
                 hash.bytes(value.as_bytes());
+                if self.diagnostics {
+                    let mut digest = Hash::default();
+                    digest.bytes(value.as_bytes());
+                    details.environment.insert(key.clone(), digest.finish());
+                }
             }
         }
+        details.checkpoint(self.diagnostics, "commands and effective environment", &hash);
         // Fingerprint explicit toolchain/configuration files and compiler
         // overrides even when they live outside the project.
         for key in [
@@ -1235,6 +1284,7 @@ impl<'a> ValidationCache<'a> {
         }
         // Never persist raw environment or command data; only digests.
         tool_fingerprint(&mut hash, project, &values, self.system, self.environment)?;
+        details.checkpoint(self.diagnostics, "toolchain executables", &hash);
         timing(
             self.diagnostics,
             started,
@@ -1263,6 +1313,7 @@ impl<'a> ValidationCache<'a> {
                 hash.bytes(&output.stdout);
             }
         }
+        details.checkpoint(self.diagnostics, "Git revision and submodules", &hash);
         timing(
             self.diagnostics,
             started,
@@ -1282,6 +1333,7 @@ impl<'a> ValidationCache<'a> {
                 self.diagnostics,
             )?;
         }
+        details.checkpoint(self.diagnostics, "Cargo dependency graph", &hash);
         let started = Instant::now();
         for ancestor in project.ancestors() {
             for file in [
@@ -1303,26 +1355,34 @@ impl<'a> ValidationCache<'a> {
                 hash.optional(&ancestor.join(file), true)?;
             }
         }
+        details.checkpoint(self.diagnostics, "project and ancestor configuration", &hash);
         if let ExecutionEnvironment::Pixi { manifest, .. } = self.environment {
             hash.file(manifest, true)?;
             hash.file(&manifest.with_file_name("pixi.lock"), true)?;
             let prefix = env_path(&values, "CONDA_PREFIX").ok_or("Pixi environment not active")?;
-            if optional_tree(&mut hash, &prefix.join("conda-meta"), true)? == 0 {
+            if hash.exact_configuration(|hash| optional_tree(hash, &prefix.join("conda-meta"), true))? == 0 {
                 return Err("Pixi package inventory absent".into());
             }
         }
+        details.checkpoint(self.diagnostics, "Pixi package inventory", &hash);
         if matches!(self.system, BuildSystem::Conan | BuildSystem::Meson) {
             let home = conan_home(&values)?;
-            for file in [
-                "global.conf",
-                "settings.yml",
-                "settings_user.yml",
-                "remotes.json",
-            ] {
-                hash.optional(&home.join(file), true)?;
-            }
-            optional_tree(&mut hash, &home.join("profiles"), true)?;
+            hash.exact_configuration(|hash| -> Fallible<()> {
+                for file in [
+                    "global.conf",
+                    "settings.yml",
+                    "settings_user.yml",
+                    "remotes.json",
+                ] {
+                    hash.optional(&home.join(file), true)?;
+                }
+                optional_tree(hash, &home.join("profiles"), true)?;
+                Ok(())
+            })?;
+            details.checkpoint(self.diagnostics, "Conan configuration and profiles", &hash);
+            // Extensions are executable inputs, not merely declarative data.
             optional_tree(&mut hash, &home.join("extensions"), true)?;
+            details.checkpoint(self.diagnostics, "Conan extensions", &hash);
         }
         if self.system == BuildSystem::Maven {
             let home = home(&values)?.join(".m2");
@@ -1380,6 +1440,7 @@ impl<'a> ValidationCache<'a> {
                 }
             }
         }
+        details.checkpoint(self.diagnostics, "configuration and environment inventories", &hash);
         timing(
             self.diagnostics,
             started,
@@ -1424,6 +1485,11 @@ impl<'a> ValidationCache<'a> {
                 samples.reused - reused_before
             ),
         );
+        if self.diagnostics {
+            details.checkpoint(true, "source files", &hash);
+            details.files = samples.diagnostic_files();
+            self.input_details.replace(Some(details));
+        }
         Ok((hash.finish(), values))
     }
     fn snapshot_with_inputs(
@@ -1638,15 +1704,27 @@ impl<'a> ValidationCache<'a> {
     pub fn input_before(&self) -> Fallible<String> {
         self.inputs().map(|(input, _)| input)
     }
+
+    /// Profile detection and Conan's local configuration initialization are
+    /// preparation, not compilation. Materialize them before the baseline.
+    pub(crate) fn input_after_conan_bootstrap(&self) -> Fallible<String> {
+        probe(self.environment, &self.runner.project_dir, "conan",
+              &["remote", "list", "--format=json"])?;
+        self.input_before()
+    }
     pub fn save(&self, before: Option<&str>, report: &RunReport) -> Fallible<()> {
         if !report.succeeded() {
             return Ok(());
         }
+        let previous = self.input_details.borrow_mut().take();
         let (input, values) = self.inputs()?;
         // Never record a result for a different set of source/config inputs
         // than those observed before the build. Reject changed inputs before
         // scanning any output inventories, which cannot make this run cacheable.
         if before != Some(input.as_str()) {
+            if let (Some(previous), Some(after)) = (previous, self.input_details.borrow().as_ref()) {
+                return Err(format!("inputs changed during execution: {}", previous.changes(after)).into());
+            }
             return Err("inputs changed during execution".into());
         }
         let (snapshot, self_binary) = self.snapshot_with_inputs(input, &values)?;

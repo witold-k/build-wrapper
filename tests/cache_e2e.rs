@@ -721,7 +721,9 @@ fn pixi_cache_fingerprints_effective_environment_and_package_inventory() {
     fs::write(prefix.join("conda-meta/tool.json"), "first version").unwrap();
     f.tool(
         "make",
-        "echo make >> \"$CALLS\"; mkdir -p build; echo artifact > build/artifact",
+        r#"echo make >> "$CALLS"; mkdir -p build; echo artifact > build/artifact
+# Package managers may rewrite identical inventory records.
+touch "$TEST_PIXI_PREFIX/conda-meta/tool.json""#,
     );
     f.tool(
         "pixi",
@@ -748,6 +750,79 @@ exec "$@""#,
     fs::write(prefix.join("conda-meta/tool.json"), "second version").unwrap();
     assert_executed(run());
     assert_eq!(status(&run(), Stage::Build), StageStatus::UpToDate);
+}
+
+
+#[test]
+fn conan_bootstrap_and_identical_config_rewrites_allow_second_run_cache_hit() {
+    let f = Fixture::new();
+    f.file("conanfile.py", "# stub recipe\n");
+    f.file("source.c", "original\n");
+    f.tool("conan", r#"
+echo "$1" >> "$CALLS"
+case "$1" in
+profile)
+    case "$2" in
+    list)
+        if [ -f "$CONAN_HOME/profiles/default" ]; then echo '["default"]'; else echo '[]'; fi;;
+    detect)
+        mkdir -p "$CONAN_HOME/profiles"
+        echo 'profile' > "$CONAN_HOME/profiles/default";;
+    esac;;
+remote)
+    test "$2" = list
+    test -f "$CONAN_HOME/remotes.json" || echo '[]' > "$CONAN_HOME/remotes.json";;
+build)
+    mkdir -p build/install-release
+    echo artifact > build/install-release/artifact
+    # Conan initializes this file lazily if the wrapper has not done so.
+    test -f "$CONAN_HOME/remotes.json" || echo '[]' > "$CONAN_HOME/remotes.json"
+    # Identical configuration rewrites must not invalidate the receipt.
+    touch "$CONAN_HOME/remotes.json" "$CONAN_HOME/profiles/default"
+    if [ -f "$ARTIFACT_ROOT/mutate-source" ]; then echo changed > source.c; fi
+    if [ -f "$ARTIFACT_ROOT/mutate-profile" ]; then echo changed > "$CONAN_HOME/profiles/default"; fi;;
+export-pkg)
+    mkdir -p "$CONAN_HOME/p/b/pkg/p"
+    echo installed > "$CONAN_HOME/p/b/pkg/p/binary";;
+esac"#);
+    f.tool(
+        "python3",
+        r#"printf '{"records":[["package","stub/1#r:id#p","%s/p/b/pkg/p"]],"installed":"%s/p/b/pkg/p"}\n' "$CONAN_HOME" "$CONAN_HOME""#,
+    );
+    let args = ["--install"];
+    let run_debug = |extra: &[&str]| {
+        let output = f.command().arg("--debug").args(args).args(extra).output().unwrap();
+        let diagnostics = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_executed(report(output, true));
+        diagnostics
+    };
+    let diagnostics = run_debug(&[]);
+    assert!(f.receipt().exists(), "{diagnostics}");
+    assert!(diagnostics.contains("Validation receipt saved"), "{diagnostics}");
+    assert_hit(&f, &args, true);
+
+    // Revalidate after a real source change immediately, without a second build.
+    f.file("source.c", "new revision\n");
+    let diagnostics = run_debug(&[]);
+    assert!(f.receipt().exists(), "{diagnostics}");
+    assert_hit(&f, &args, true);
+
+    // A real profile change during compilation is not initialization.
+    fs::write(f.root.join("installed/mutate-profile"), "").unwrap();
+    let diagnostics = run_debug(&["--force"]);
+    assert!(!f.receipt().exists(), "{diagnostics}");
+    assert!(diagnostics.contains("first differing section: Conan configuration and profiles"), "{diagnostics}");
+    assert!(diagnostics.contains("profiles/default"), "{diagnostics}");
+    fs::remove_file(f.root.join("installed/mutate-profile")).unwrap();
+    run_debug(&[]);
+    assert_hit(&f, &args, true);
+
+    // Still reject a source edit during execution, even if the build reports success.
+    fs::write(f.root.join("installed/mutate-source"), "").unwrap();
+    let diagnostics = run_debug(&["--force"]);
+    assert!(!f.receipt().exists(), "{diagnostics}");
+    assert!(diagnostics.contains("first differing section: source files"), "{diagnostics}");
+    assert!(diagnostics.contains("source.c"), "{diagnostics}");
 }
 
 #[test]

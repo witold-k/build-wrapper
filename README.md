@@ -141,7 +141,10 @@ current file identity, permissions, size, modification and change timestamps
 match. Very recent files are always reread; other platforms read samples as
 before. A missing or corrupt memo is ignored. This optimization applies to
 all backends, including installed artifacts. The memo contains paths, stamps
-and digests, not file contents.
+and digests, not file contents. Declarative Conan configuration/profiles and
+Pixi package records use memoized full-content digests and permissions instead
+of modification timestamps, so identical rewrites do not invalidate validation.
+Source files, tool executables and Conan extension code retain metadata checks.
 
 - Project source files (including uncommitted and ignored inputs), Git state
   and recursive submodule revisions; known workspace configuration and
@@ -192,7 +195,12 @@ directory (for example `-i` for Cargo, CMake or Meson) to avoid this cost.
 Use `--debug` to display cache diagnostics (including hit/miss and phase timings).
 Without it, a cache hit reports a single `Nothing to do.` line after detection
 and any requested version-control operations.
-Debug diagnostics go to stderr, leaving JSON stdout unchanged. Initial configuration or dependency
+Debug diagnostics go to stderr, leaving JSON stdout unchanged. On a Conan
+cache miss the profile and local remote configuration are initialized before
+fingerprinting the inputs to recipe export, setup, build and test. Genuine
+changes during execution still prevent saving the receipt; `--debug` identifies
+the first differing input section and changed environment variable names or
+file paths, never environment values. Other initial configuration or dependency
 lockfile creation can require one additional validation before a receipt is
 reusable. `--clean`, `--mrproper`, custom commands and configure-only runs
 invalidate the affected project's receipt. `--force` executes the pipeline and
