@@ -286,6 +286,15 @@ esac"#,
         };
         assert_executed(f.run(&args));
         assert_hit(&f, &args, install);
+        if profile == "cargo" {
+            let calls = f.calls();
+            let live = f.live_command().args(&args).output().unwrap();
+            assert!(live.status.success(), "{live:?}");
+            let json = report(f.command().arg("--erroronly").args(&args).output().unwrap(), true);
+            assert_eq!(status(&json, Stage::Install), StageStatus::UpToDate);
+            assert!(json.stages.iter().all(|stage| stage.diagnostics.is_empty()));
+            assert_eq!(f.calls(), calls, "output mode must not invalidate validation");
+        }
         let mut forced = args.clone();
         forced.push("--force");
         assert_executed(f.run(&forced));
@@ -1200,4 +1209,55 @@ fn upgrades_legacy_cache_into_build_directory_without_new_source_files() {
     assert_hit(&f, &[], false);
     f.run(&["--clean"]);
     assert!(!f.project.join("build/.build-wrapper-cache").exists());
+}
+
+#[test]
+fn cargo_structured_errors_survive_erroronly_without_additional_commands() {
+    let f = Fixture::new();
+    f.file("Cargo.toml", "[package]\nname='diagnostic-stub'\nversion='0.1.0'\n");
+    f.file("src/lib.rs", "broken\n");
+    let metadata = serde_json::json!({
+        "target_directory": f.project.join("target"),
+        "workspace_root": f.project,
+        "packages": [{"manifest_path": f.project.join("Cargo.toml"), "source": null}]
+    });
+    let event = serde_json::json!({
+        "reason": "compiler-message",
+        "package_id": "diagnostic-stub",
+        "manifest_path": f.project.join("Cargo.toml"),
+        "target": {"name": "diagnostic-stub", "src_path": f.project.join("src/lib.rs")},
+        "message": {
+            "message": "broken source", "level": "error", "code": {"code": "E0000"},
+            "spans": [{
+                "file_name": "src/lib.rs", "line_start": 1, "column_start": 1,
+                "line_end": 1, "column_end": 7, "is_primary": true
+            }]
+        }
+    });
+    // The stand-in rejects a missing JSON flag, emits the event once, and
+    // records actual build/lint/test invocations separately from metadata.
+    f.tool("cargo", &format!(r#"
+case "$1" in
+metadata) printf '%s\n' '{metadata}'; exit 0;;
+-V) printf 'cargo 1.99\n'; exit 0;;
+esac
+echo "$1" >> "$CALLS"
+case " $* " in *" --message-format=json "*) ;; *) exit 90;; esac
+printf '%s\n' '{event}'
+echo ordinary-stderr >&2
+exit 1"#));
+    let result = report(f.command().args(["--erroronly", "--force"]).output().unwrap(), false);
+    let failure = result.first_failure().unwrap();
+    assert_eq!(failure.stage, Stage::Build);
+    assert_eq!(failure.exit_code, Some(1));
+    assert!(failure.stdout.is_empty());
+    assert!(failure.stderr.contains("ordinary-stderr"));
+    assert_eq!(failure.diagnostics.len(), 1);
+    let diagnostic = &failure.diagnostics[0];
+    assert_eq!(diagnostic.file, Some(f.project.join("src/lib.rs")));
+    assert_eq!(diagnostic.code.as_deref(), Some("E0000"));
+    assert!(!diagnostic.dependencies.complete);
+    assert_eq!(f.calls(), "build\n");
+    assert_eq!(status(&result, Stage::Test), StageStatus::NotRun);
+    assert!(!f.receipt().exists());
 }

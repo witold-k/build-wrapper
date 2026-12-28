@@ -122,7 +122,20 @@ pub(crate) fn execute_stage_with_output(
     mode: OutputMode,
 ) -> StageResult {
     let start = Instant::now();
-    let output = execute_with_output(cmd, cwd, mode);
+    // Only the execution copy gets the compiler's JSON option. The planned
+    // commands and validation fingerprint are unchanged.
+    let json_command = if mode.is_live() {
+        None
+    } else {
+        crate::diagnostics::cargo::json_command(cmd)
+    };
+    let effective = json_command.as_ref().unwrap_or(cmd);
+    let capture_mode = if json_command.is_some() {
+        OutputMode::Capture
+    } else {
+        mode
+    };
+    let output = execute_with_output(effective, cwd, capture_mode);
     let duration_ms = start.elapsed().as_millis();
     match output {
         Ok(output) => StageResult {
@@ -132,9 +145,18 @@ pub(crate) fn execute_stage_with_output(
             } else {
                 StageStatus::Failed
             },
-            command: Some(cmd.clone()),
+            command: Some(effective.clone()),
             exit_code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            diagnostics: if json_command.is_some() {
+                crate::diagnostics::cargo::parse(&String::from_utf8_lossy(&output.stdout), cwd, stage)
+            } else {
+                Vec::new()
+            },
+            stdout: if mode.error_only() {
+                String::new()
+            } else {
+                String::from_utf8_lossy(&output.stdout).into_owned()
+            },
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             duration_ms,
             error: None,
@@ -142,10 +164,11 @@ pub(crate) fn execute_stage_with_output(
         Err(err) => StageResult {
             stage,
             status: StageStatus::Failed,
-            command: Some(cmd.clone()),
+            command: Some(effective.clone()),
             exit_code: None,
             stdout: String::new(),
             stderr: String::new(),
+            diagnostics: Vec::new(),
             duration_ms,
             error: Some(err.to_string()),
         },

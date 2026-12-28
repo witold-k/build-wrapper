@@ -44,6 +44,9 @@ pub struct StageResult {
     pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    /// Compiler diagnostics from this execution, not persisted in validation receipts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<crate::diagnostics::Diagnostic>,
     pub duration_ms: u128,
     /// Failure to resolve a conditional command, start or wait for the process.
     pub error: Option<String>,

@@ -432,6 +432,7 @@ pub fn latest_with_output(project: &Path, mode: OutputMode) -> StageResult {
             exit_code: None,
             stdout: String::new(),
             stderr: String::new(),
+            diagnostics: Vec::new(),
             duration_ms: 0,
             error: None,
         },

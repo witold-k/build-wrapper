@@ -41,6 +41,7 @@ pub fn mrproper_with_output(root: &Path, mode: OutputMode) -> StageResult {
         exit_code: None,
         stdout: String::new(),
         stderr: String::new(),
+        diagnostics: Vec::new(),
         duration_ms: 0,
         error: None,
     };

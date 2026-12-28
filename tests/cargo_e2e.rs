@@ -29,5 +29,19 @@ fn rust_cargo_end_to_end() {
     assert_eq!(first.stages[2].status, StageStatus::Succeeded);
     assert_eq!(first.stages[3].status, StageStatus::Succeeded);
     project.use_broken_sources("cargo");
-    assert_build_fails(&run(&project.0, BuildSystem::Cargo));
+    let broken = run(&project.0, BuildSystem::Cargo);
+    assert_build_fails(&broken);
+    let diagnostics = &broken.first_failure().unwrap().diagnostics;
+    let diagnostic = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code.as_deref() == Some("E0425"))
+        .expect("rustc diagnostic missing");
+    assert_eq!(
+        diagnostic.file.as_deref(),
+        Some(project.0.join("src/lib.rs").canonicalize().unwrap().as_path())
+    );
+    assert_eq!(diagnostic.line, Some(1));
+    assert_eq!(diagnostic.severity, "error");
+    assert!(!diagnostic.dependencies.complete);
+    assert!(diagnostic.file.as_ref().unwrap().is_absolute());
 }

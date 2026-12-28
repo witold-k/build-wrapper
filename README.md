@@ -78,13 +78,41 @@ anyb --force --erroronly --json
 
 With `--json`, the structured JSON report is still emitted to stdout, but
 child stdout fields are empty. Internal metadata queries retain their stdout
-for parsing, and `--cb` still copies the entire multiplexer scrollback.
+for parsing; structured compiler diagnostics are retained even when child stdout
+is discarded. `--cb` still copies the entire multiplexer scrollback.
 
 Request structured output (captured stdout/stderr, no live tool output):
 
 ```sh
 build-wrapper --project . --json
 ```
+
+### Structured compiler diagnostics
+
+Captured Cargo build, check, Clippy, test and rustc stages request Cargo's
+native JSON messages in the existing command, including when using Pixi.
+Live output, explicit non-JSON compiler formats and Cargo install (which
+does not support this option) remain unchanged. No additional compiler
+invocation or dependency scan is performed.
+
+A stage with compiler messages has an additive `diagnostics` array. The
+existing `stdout`, `stderr`, exit status and error fields remain available
+(normal captured Cargo stdout now contains its native JSON events).
+Each diagnostic includes its severity, compiler code, message, absolute
+primary file path, one-based line and column, labeled locations and child
+notes. Unresolved or virtual relative paths have a null `file` and retain
+the compiler's original name in `locations[].reported_file`. Absolute paths
+reported by the compiler may refer to remapped or unavailable source files.
+
+The shared `dependencies` object records scope, direct and transitive paths,
+and completeness. Rust compiler messages do not provide a file dependency
+graph, so the current adapter explicitly reports `scope: "unavailable"`
+and `complete: false`, not a claim of zero dependencies. Other language
+adapters can populate this shared model later.
+
+The JSON option is applied only to the actual subprocess, never to the
+cached pipeline commands. Cache hits do not execute or replay diagnostics;
+use `--force` when fresh diagnostics are required.
 
 The default pipeline is:
 

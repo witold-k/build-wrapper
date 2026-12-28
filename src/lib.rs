@@ -11,6 +11,7 @@ pub mod cli;
 pub mod mux;
 pub mod vc;
 
+pub mod diagnostics;
 pub mod process;
 pub mod result;
 

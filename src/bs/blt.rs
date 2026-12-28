@@ -188,6 +188,7 @@ impl BltRunner {
                     exit_code: None,
                     stdout: String::new(),
                     stderr: String::new(),
+                    diagnostics: Vec::new(),
                     duration_ms: 0,
                     error: None,
                 }
@@ -245,6 +246,7 @@ impl BltRunner {
                         exit_code: None,
                         stdout: String::new(),
                         stderr: String::new(),
+                        diagnostics: Vec::new(),
                         duration_ms: 0,
                         error: Some(error),
                     },
@@ -267,6 +269,7 @@ impl BltRunner {
             exit_code: None,
             stdout: String::new(),
             stderr: String::new(),
+            diagnostics: Vec::new(),
             duration_ms: 0,
             error: None,
         }

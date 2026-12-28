@@ -217,6 +217,7 @@ pub fn clean_with_output(
         exit_code: None,
         stdout: String::new(),
         stderr: String::new(),
+        diagnostics: Vec::new(),
         duration_ms: 0,
         error: None,
     };

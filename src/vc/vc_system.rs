@@ -161,6 +161,7 @@ impl VcSystem {
                 exit_code: None,
                 stdout: String::new(),
                 stderr: String::new(),
+                diagnostics: Vec::new(),
                 duration_ms: 0,
                 error: Some(error),
             },

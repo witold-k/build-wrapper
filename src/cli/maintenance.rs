@@ -92,6 +92,7 @@ pub(super) fn update_project(options: &Options) -> Result<UpdateOutcome, String>
                 exit_code: None,
                 stdout: String::new(),
                 stderr: String::new(),
+                diagnostics: Vec::new(),
                 duration_ms: 0,
                 error: None,
             };
@@ -203,6 +204,7 @@ pub(super) fn clean_project(options: &Options) -> Result<bool, String> {
             exit_code: None,
             stdout: String::new(),
             stderr: String::new(),
+            diagnostics: Vec::new(),
             duration_ms: 0,
             error: Some(error),
         }),

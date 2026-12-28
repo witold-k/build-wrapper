@@ -1695,6 +1695,7 @@ impl<'a> ValidationCache<'a> {
                     exit_code: None,
                     stdout: String::new(),
                     stderr: String::new(),
+                    diagnostics: Vec::new(),
                     duration_ms: 0,
                     error: None,
                 })
