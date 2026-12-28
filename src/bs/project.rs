@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Witold Kaminski
 
 use crate::{BuildSystem, ExecutionEnvironment};
-use std::{env, fs};
 use std::path::{Path, PathBuf};
+use std::{env, fs};
 
 pub(crate) fn select_target(
     project: &Path,

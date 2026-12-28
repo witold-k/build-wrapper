@@ -117,7 +117,8 @@ impl BuildSystem {
         project: &Path,
         environment: &ExecutionEnvironment,
     ) -> Result<PathBuf, String> {
-        self.backend().resolve_default_target_dir(project, environment)
+        self.backend()
+            .resolve_default_target_dir(project, environment)
     }
 
     /// Marker indicating that configuration has completed.
@@ -138,7 +139,8 @@ impl BuildSystem {
         config_args: &[String],
     ) -> BuildCommands {
         let mut commands = self.commands(project, target);
-        self.backend().append_config_args(&mut commands, config_args);
+        self.backend()
+            .append_config_args(&mut commands, config_args);
         commands
     }
 

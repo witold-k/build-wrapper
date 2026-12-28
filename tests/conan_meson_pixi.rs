@@ -430,12 +430,24 @@ esac"#,
         .find(|s| s.stage == Stage::Setup)
         .unwrap();
     assert!(
-        setup.command.as_ref().unwrap().args.iter().any(|a| a == "--buildtype=release")
+        setup
+            .command
+            .as_ref()
+            .unwrap()
+            .args
+            .iter()
+            .any(|a| a == "--buildtype=release")
     );
     let install = report.stages.last().unwrap();
     assert_eq!(install.status, StageStatus::Succeeded);
     assert!(
-        install.command.as_ref().unwrap().args.iter().any(|a| a == "--no-rebuild")
+        install
+            .command
+            .as_ref()
+            .unwrap()
+            .args
+            .iter()
+            .any(|a| a == "--no-rebuild")
     );
 }
 
@@ -471,7 +483,12 @@ test "$action" != "$(cat fail)""#,
             assert!(output.status.success(), "{output:?}");
             assert_eq!(calls, "clippy\ntest\ninstall\n");
             assert_eq!(
-                report.stages.iter().find(|s| s.stage == Stage::Build).unwrap().status,
+                report
+                    .stages
+                    .iter()
+                    .find(|s| s.stage == Stage::Build)
+                    .unwrap()
+                    .status,
                 StageStatus::Skipped
             );
             assert_eq!(install.status, StageStatus::Succeeded);
@@ -627,14 +644,20 @@ esac"#,
     let report: RunReport = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report.stages.last().unwrap().stage, Stage::Test);
     assert_eq!(report.stages.last().unwrap().status, StageStatus::Succeeded);
-    assert_eq!(fs::read_to_string(f.0.join("meson-calls")).unwrap(), "test\n");
+    assert_eq!(
+        fs::read_to_string(f.0.join("meson-calls")).unwrap(),
+        "test\n"
+    );
 
     fs::write(f.0.join("tests-inventory"), "[]").unwrap();
     let result = f.run(&[]);
     assert!(result.status.success(), "{result:?}");
     let report: RunReport = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report.stages.last().unwrap().status, StageStatus::Skipped);
-    assert_eq!(fs::read_to_string(f.0.join("meson-calls")).unwrap(), "test\n");
+    assert_eq!(
+        fs::read_to_string(f.0.join("meson-calls")).unwrap(),
+        "test\n"
+    );
 
     fs::remove_file(f.0.join("tests-inventory")).unwrap();
     let result = f.run(&[]);
@@ -710,10 +733,7 @@ touch tested"#,
         assert_eq!(install.stage, Stage::Install);
         let calls = fs::read_to_string(f.0.join("calls")).unwrap();
         let (expected, status) = match fail {
-            "none" => (
-                "build\ntest\nexport-pkg\n",
-                StageStatus::Succeeded,
-            ),
+            "none" => ("build\ntest\nexport-pkg\n", StageStatus::Succeeded),
             "build" => ("build\n", StageStatus::NotRun),
             "test" => ("build\ntest\n", StageStatus::NotRun),
             _ => ("build\ntest\nexport-pkg\n", StageStatus::Failed),
@@ -787,9 +807,10 @@ class Fixture(ConanFile):
     assert!(output.status.success(), "{output:?}");
     let report: RunReport = serde_json::from_slice(&output.stdout).unwrap();
     assert!(
-        report.stages.iter().any(|stage| {
-            stage.stage == Stage::Test && stage.status == StageStatus::Succeeded
-        })
+        report
+            .stages
+            .iter()
+            .any(|stage| { stage.stage == Stage::Test && stage.status == StageStatus::Succeeded })
     );
     assert_eq!(report.stages.last().unwrap().status, StageStatus::Succeeded);
 

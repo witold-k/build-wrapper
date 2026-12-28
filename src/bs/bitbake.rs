@@ -45,9 +45,7 @@ pub(super) fn commands_with_config(config: &BuildConfig) -> Result<BuildCommands
             .iter()
             .any(|t| t.trim().is_empty() || t.starts_with('-'))
     {
-        return Err(
-            "BitBake requires at least one valid --recipe RECIPE (or image)".into(),
-        );
+        return Err("BitBake requires at least one valid --recipe RECIPE (or image)".into());
     }
     if config
         .test_task
@@ -71,9 +69,15 @@ pub(super) fn commands_with_config(config: &BuildConfig) -> Result<BuildCommands
 pub(super) fn clean_recipes(project: &Path, recipes: &[String]) -> Result<CommandSpec, String> {
     if !is_build_dir(project)
         || recipes.is_empty()
-        || recipes.iter().any(|r| r.trim().is_empty() || r.starts_with('-'))
+        || recipes
+            .iter()
+            .any(|r| r.trim().is_empty() || r.starts_with('-'))
     {
-        return Err("BitBake clean requires an initialized build directory and --recipe RECIPE".into());
+        return Err(
+            "BitBake clean requires an initialized build directory and --recipe RECIPE".into(),
+        );
     }
-    Ok(CommandSpec::new("bitbake").args(["-c", "clean"]).args(recipes.to_vec()))
+    Ok(CommandSpec::new("bitbake")
+        .args(["-c", "clean"])
+        .args(recipes.to_vec()))
 }

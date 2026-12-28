@@ -19,7 +19,7 @@ use std::time::Instant;
 
 const CACHE_DIR: &str = ".build-wrapper-cache";
 const STATE: &str = "state.json";
-const SCHEMA: u32 = 5;
+const SCHEMA: u32 = 6;
 const SAMPLES: &str = "samples-v1.json";
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
@@ -122,17 +122,36 @@ fn inventory_tree(
     Ok(count)
 }
 
-fn wrapper_identity() -> Fallible<&'static str> {
+struct WrapperIdentity {
+    path: PathBuf,
+    digest: String,
+}
+
+fn wrapper_identity() -> Fallible<&'static WrapperIdentity> {
     use std::sync::OnceLock;
-    static ID: OnceLock<Option<String>> = OnceLock::new();
+    static ID: OnceLock<Option<WrapperIdentity>> = OnceLock::new();
     ID.get_or_init(|| {
-        let path = env::current_exe().ok()?;
-        // Capture the running executable once, before a self-install can
-        // replace it on disk. Identical binaries share the identity.
-        Some(hex_digest(&full_file_hash(&path).ok()?))
+        // Capture both path and content before a self-install can replace
+        // the executable. On Linux current_exe may then point at a deleted inode.
+        let path = env::current_exe().ok()?.canonicalize().ok()?;
+        let digest = hex_digest(&full_file_hash(&path).ok()?);
+        Some(WrapperIdentity { path, digest })
     })
-    .as_deref()
+    .as_ref()
     .ok_or_else(|| "wrapper identity unavailable".into())
+}
+
+/// Only a successful path install of this wrapper into the exact location
+/// it was launched from may hand its receipt to the replacement executable.
+fn receipt_wrapper(candidate: Option<&Path>) -> Fallible<String> {
+    let running = wrapper_identity()?;
+    if let Some(path) = candidate
+        && fs::symlink_metadata(path)?.is_file()
+        && path.canonicalize()? == running.path
+    {
+        return Ok(hex_digest(&full_file_hash(path)?));
+    }
+    Ok(running.digest.clone())
 }
 
 fn optional_tree(hash: &mut Hash, root: &Path, content: bool) -> Fallible<usize> {
@@ -677,7 +696,7 @@ fn percent_decode(text: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn cargo_installation(hash: &mut Hash, project: &Path, values: &Env) -> Fallible<()> {
+fn cargo_installation(hash: &mut Hash, project: &Path, values: &Env) -> Fallible<Option<PathBuf>> {
     let root = cargo_install_root(project, values)?;
     let registry = root.join(".crates2.json");
     // Match the exact path-installed package, not merely an unrelated
@@ -688,8 +707,10 @@ fn cargo_installation(hash: &mut Hash, project: &Path, values: &Env) -> Fallible
         .ok_or("invalid Cargo installation registry")?;
     let project = project.canonicalize()?;
     let mut matched = 0;
+    let mut self_binary = None;
+    let wrapper_bin = format!("build-wrapper{}", env::consts::EXE_SUFFIX);
     for (id, value) in records {
-        let Some((_, url)) = id.split_once(" (path+file://") else {
+        let Some((package, url)) = id.split_once(" (path+file://") else {
             continue;
         };
         let Some(url) = url.strip_suffix(')') else {
@@ -716,14 +737,18 @@ fn cargo_installation(hash: &mut Hash, project: &Path, values: &Env) -> Fallible
             ) {
                 return Err("invalid Cargo binary name".into());
             }
-            hash.file(&root.join("bin").join(name), true)?;
+            let binary = root.join("bin").join(name);
+            hash.file(&binary, true)?;
+            if package.split_whitespace().next() == Some("build-wrapper") && name == wrapper_bin {
+                self_binary = Some(binary);
+            }
             matched += 1;
         }
     }
     if matched == 0 {
         return Err("no matching installed Cargo binaries".into());
     }
-    Ok(())
+    Ok(self_binary)
 }
 
 fn installation(
@@ -732,11 +757,12 @@ fn installation(
     target: &Path,
     values: &Env,
     samples: &RefCell<SampleCache>,
-) -> Fallible<String> {
+) -> Fallible<(String, Option<PathBuf>)> {
     let mut hash = Hash::with_samples(samples);
+    let mut self_binary = None;
     match system {
         BuildSystem::Cargo => {
-            cargo_installation(&mut hash, project, values)?;
+            self_binary = cargo_installation(&mut hash, project, values)?;
         }
         BuildSystem::Cmake | BuildSystem::Meson => {
             let manifest = if system == BuildSystem::Cmake {
@@ -777,7 +803,7 @@ fn installation(
         }
         _ => return Err("no supported installation profile".into()),
     }
-    Ok(hash.finish())
+    Ok((hash.finish(), self_binary))
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -790,6 +816,8 @@ struct Snapshot {
 #[derive(Serialize, Deserialize)]
 struct Receipt {
     schema: u32,
+    #[serde(default)]
+    wrapper: String,
     snapshot: Snapshot,
     stages: Vec<(Stage, StageStatus)>,
 }
@@ -1096,13 +1124,18 @@ impl<'a> ValidationCache<'a> {
         let started = Instant::now();
         let mut hash = Hash::with_samples(&self.samples);
         hash.bytes(env!("CARGO_PKG_VERSION").as_bytes());
-        hash.bytes(wrapper_identity()?.as_bytes());
+        // The executable digest is checked separately in the receipt.
+        // Capture it now, while the running executable still exists.
+        wrapper_identity()?;
         timing(self.diagnostics, started, format_args!("Wrapper identity"));
         let started = Instant::now();
         hash.bytes(
             format!(
                 "{:?}:{:?}:{}:{}",
-                self.system, self.runner.setup_mode, self.runner.run_setup, self.runner.install_builds
+                self.system,
+                self.runner.setup_mode,
+                self.runner.run_setup,
+                self.runner.install_builds
             )
             .as_bytes(),
         );
@@ -1370,7 +1403,11 @@ impl<'a> ValidationCache<'a> {
         );
         Ok((hash.finish(), values))
     }
-    fn snapshot_with_inputs(&self, input: String, values: &Env) -> Fallible<Snapshot> {
+    fn snapshot_with_inputs(
+        &self,
+        input: String,
+        values: &Env,
+    ) -> Fallible<(Snapshot, Option<PathBuf>)> {
         let started = Instant::now();
         let mut output = Hash::default();
         let mut count = 0;
@@ -1427,7 +1464,7 @@ impl<'a> ValidationCache<'a> {
             .map(|_| {
                 if self.system == BuildSystem::Conan {
                     return match conan_evidence {
-                        Some((files, digest)) if files > 0 => Ok(digest),
+                        Some((files, digest)) if files > 0 => Ok((digest, None)),
                         _ => Err("no Conan cache packages".into()),
                     };
                 }
@@ -1445,11 +1482,18 @@ impl<'a> ValidationCache<'a> {
             started,
             format_args!("Installation evidence"),
         );
-        Ok(Snapshot {
-            input,
-            output: output.finish(),
-            installed,
-        })
+        let (installed, self_binary) = match installed {
+            Some((digest, candidate)) => (Some(digest), candidate),
+            None => (None, None),
+        };
+        Ok((
+            Snapshot {
+                input,
+                output: output.finish(),
+                installed,
+            },
+            self_binary,
+        ))
     }
     fn expected_stages(&self) -> Vec<Stage> {
         let mut stages = Vec::new();
@@ -1530,7 +1574,10 @@ impl<'a> ValidationCache<'a> {
         if receipt.snapshot.input != input {
             return Err("source, configuration, environment or toolchain changed".into());
         }
-        let snapshot = self.snapshot_with_inputs(input, &values)?;
+        if receipt.wrapper != wrapper_identity()?.digest {
+            return Err("wrapper executable changed".into());
+        }
+        let (snapshot, _) = self.snapshot_with_inputs(input, &values)?;
         if receipt.snapshot.output != snapshot.output {
             return Err("build outputs or dependency inventory changed".into());
         }
@@ -1572,9 +1619,23 @@ impl<'a> ValidationCache<'a> {
         if before != Some(input.as_str()) {
             return Err("inputs changed during execution".into());
         }
-        let snapshot = self.snapshot_with_inputs(input, &values)?;
+        let (snapshot, self_binary) = self.snapshot_with_inputs(input, &values)?;
+        let self_binary = self_binary.filter(|_| {
+            self.system == BuildSystem::Cargo
+                && self.runner.install_builds
+                && report.stages.iter().any(|stage| {
+                    stage.stage == Stage::Install && stage.status == StageStatus::Succeeded
+                })
+        });
+        let wrapper = receipt_wrapper(self_binary.as_deref())?;
+        if self.diagnostics && wrapper != wrapper_identity()?.digest {
+            crate::progress::emit(format_args!(
+                "Cache: Certified self-install replacement executable"
+            ));
+        }
         let receipt = Receipt {
             schema: SCHEMA,
+            wrapper,
             snapshot,
             stages: report
                 .stages

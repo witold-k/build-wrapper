@@ -70,9 +70,10 @@ impl Backend for Meson {
         target: &Path,
         target_arg: &str,
     ) -> Result<Option<CommandSpec>, String> {
-        Ok(target.join("meson-private/coredata.dat").is_file().then(|| {
-            CommandSpec::new("meson").args(["compile", "-C", target_arg, "--clean"])
-        }))
+        Ok(target
+            .join("meson-private/coredata.dat")
+            .is_file()
+            .then(|| CommandSpec::new("meson").args(["compile", "-C", target_arg, "--clean"])))
     }
 
     fn clean_needs_configured_dir(&self) -> bool {

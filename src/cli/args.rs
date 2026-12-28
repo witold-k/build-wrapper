@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-pub(super) fn usage() -> &'static str {
-    r#"build-wrapper - Build, lint and test projects
+use crate::process::OutputMode;
+use crate::{BuildSystem, EnvironmentMode, SetupMode};
+use std::path::PathBuf;
 
-USAGE:
+pub(super) fn usage() -> &'static str {
+    concat!(
+        "build-wrapper ",
+        env!("CARGO_PKG_VERSION"),
+        " - Build, lint and test projects\n\n",
+        r#"USAGE:
     build-wrapper [OPTIONS]
     build-wrapper -r [DIR] [OPTIONS]
 
@@ -133,9 +139,316 @@ EXIT CODES:
 
 Commands are executed directly, never through a shell.
 "#
+    )
 }
 
-pub(super) fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
     args.next()
         .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+/// Parsed invocation, independent of filesystem discovery or subprocess execution.
+pub(super) struct Options {
+    pub(super) project: PathBuf,
+    pub(super) system_name: Option<String>,
+    pub(super) vc_system_name: Option<String>,
+    pub(super) mux_system_name: Option<String>,
+    pub(super) clipboard_only: bool,
+    pub(super) clipboard_conflict: bool,
+    pub(super) update: Option<Option<String>>,
+    pub(super) latest: bool,
+    pub(super) target: Option<PathBuf>,
+    pub(super) command_file: Option<PathBuf>,
+    pub(super) setup_mode: SetupMode,
+    pub(super) environment_mode: EnvironmentMode,
+    pub(super) pixi_env: Option<String>,
+    pub(super) pixi_manifest: Option<PathBuf>,
+    pub(super) config_args: Vec<String>,
+    pub(super) build_targets: Vec<String>,
+    pub(super) test_task: Option<String>,
+    pub(super) configure_only: bool,
+    pub(super) install: bool,
+    pub(super) force: bool,
+    pub(super) clean: bool,
+    pub(super) mrproper: bool,
+    pub(super) output_mode: OutputMode,
+    pub(super) debug: bool,
+    pub(super) recursive: Option<PathBuf>,
+    pub(super) isolated: bool,
+    pub(super) project_explicit: bool,
+}
+
+impl Options {
+    pub(super) fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Self>, String> {
+        let mut project = PathBuf::from(".");
+        let mut system_name = None;
+        let mut vc_system_name = None;
+        let mut mux_system_name = None;
+        let mut clipboard_only = false;
+        let mut clipboard_conflict = false;
+        let mut update: Option<Option<String>> = None;
+        let mut latest = false;
+        let mut target = None;
+        let mut command_file = None;
+        let mut setup_mode = SetupMode::Auto;
+        let mut environment_mode = EnvironmentMode::Auto;
+        let mut pixi_env = None;
+        let mut pixi_manifest: Option<PathBuf> = None;
+        let mut config_args = Vec::new();
+        let mut build_targets = Vec::new();
+        let mut test_task = None;
+        let mut configure_only = false;
+        let mut install = false;
+        let mut force = false;
+        let mut clean = false;
+        let mut mrproper = false;
+        let mut json = false;
+        let mut debug = false;
+        let mut error_only = false;
+        let mut recursive = None;
+        let mut isolated = false;
+        let mut project_explicit = false;
+        let mut args = args.into_iter().peekable();
+        while let Some(arg) = args.next() {
+            if !matches!(arg.as_str(), "--cb" | "--mux-system" | "--help" | "-h") {
+                clipboard_conflict = true;
+            }
+            match arg.as_str() {
+                "--cb" => {
+                    if clipboard_only {
+                        return Err("duplicate --cb option".into());
+                    }
+                    clipboard_only = true;
+                }
+                "--mux-system" => mux_system_name = Some(take_value(&mut args, &arg)?),
+                "--project" => {
+                    project_explicit = true;
+                    project = PathBuf::from(take_value(&mut args, &arg)?);
+                }
+                "-r" | "--recursive" => {
+                    if recursive.is_some() {
+                        return Err("duplicate recursive option".to_owned());
+                    }
+                    recursive = Some(if args.peek().is_some_and(|s| !s.starts_with('-')) {
+                        PathBuf::from(args.next().unwrap())
+                    } else {
+                        PathBuf::from(".")
+                    });
+                }
+                "-i" | "--isolated" => isolated = true,
+                "--system" => system_name = Some(take_value(&mut args, &arg)?),
+                "--vc-system" => vc_system_name = Some(take_value(&mut args, &arg)?),
+                "--latest" => latest = true,
+                "--update" => {
+                    if update.is_some() {
+                        return Err("duplicate --update option".into());
+                    }
+                    update = Some(if args.peek().is_some_and(|s| !s.starts_with('-')) {
+                        args.next()
+                    } else {
+                        None
+                    });
+                }
+                flag if flag.starts_with("--update=") => {
+                    if update.is_some() {
+                        return Err("duplicate --update option".into());
+                    }
+                    update = Some(Some(flag["--update=".len()..].to_owned()));
+                }
+                "--target" => target = Some(PathBuf::from(take_value(&mut args, &arg)?)),
+                "--commands" => command_file = Some(PathBuf::from(take_value(&mut args, &arg)?)),
+                "--environment" => {
+                    environment_mode = match take_value(&mut args, &arg)?.as_str() {
+                        "auto" => EnvironmentMode::Auto,
+                        "native" => EnvironmentMode::Native,
+                        "pixi" => EnvironmentMode::Pixi,
+                        value => return Err(format!("invalid environment mode: {value}")),
+                    }
+                }
+                "--pixi-env" => pixi_env = Some(take_value(&mut args, &arg)?),
+                "--pixi-manifest" => {
+                    pixi_manifest = Some(PathBuf::from(take_value(&mut args, &arg)?))
+                }
+                "--no-setup" => setup_mode = SetupMode::Never,
+                "--setup" => {
+                    setup_mode = match take_value(&mut args, &arg)?.as_str() {
+                        "auto" => SetupMode::Auto,
+                        "always" => SetupMode::Always,
+                        "never" => SetupMode::Never,
+                        value => return Err(format!("invalid setup mode: {value}")),
+                    }
+                }
+                "--recipe" => build_targets.push(take_value(&mut args, &arg)?),
+                "--test-task" => test_task = Some(take_value(&mut args, &arg)?),
+                "--configure-arg" => config_args.push(take_value(&mut args, &arg)?),
+                "--configure" => configure_only = true,
+                "--install" => install = true,
+                "--force" => force = true,
+                "--clean" => clean = true,
+                "--mrproper" => mrproper = true,
+                "--" if configure_only => {
+                    config_args.extend(args);
+                    break;
+                }
+                "--json" => json = true,
+                "--debug" => debug = true,
+                "--erroronly" => error_only = true,
+                "--help" | "-h" => return Ok(None),
+                _ => return Err(format!("unknown argument: {arg}\n{}", usage())),
+            }
+        }
+        let output_mode = OutputMode::from_flags(json, error_only);
+        force |= setup_mode == SetupMode::Always;
+        if (clean || mrproper)
+            && (configure_only
+                || install
+                || force
+                || recursive.is_some()
+                || command_file.is_some()
+                || update.is_some()
+                || latest
+                || setup_mode != SetupMode::Auto
+                || !config_args.is_empty()
+                || test_task.is_some())
+        {
+            return Err("--clean and --mrproper are standalone operations; they cannot be combined with build, configure, update or recursive options".into());
+        }
+        if clean && mrproper {
+            return Err("--mrproper already includes --clean".into());
+        }
+        if install
+            && (configure_only
+                || recursive.is_some()
+                || command_file.is_some()
+                || setup_mode == SetupMode::Never)
+        {
+            return Err("--install requires a full built-in single-project pipeline".into());
+        }
+        if isolated && (target.is_some() || command_file.is_some()) {
+            return Err("--isolated conflicts with --target and --commands".to_owned());
+        }
+        if environment_mode == EnvironmentMode::Native
+            && (pixi_env.is_some() || pixi_manifest.is_some())
+        {
+            return Err("--pixi-env and --pixi-manifest conflict with --environment native".into());
+        }
+        if latest
+            && (update.is_some()
+                || configure_only
+                || recursive.is_some()
+                || vc_system_name.is_some())
+        {
+            return Err("--latest is Git-only and conflicts with --update, --configure, --recursive and --vc-system".into());
+        }
+        if update.is_none() && vc_system_name.is_some() {
+            return Err("--vc-system requires --update".into());
+        }
+        if update.is_some() && (configure_only || recursive.is_some()) {
+            return Err("--update runs the full build pipeline and cannot be combined with --configure or --recursive".into());
+        }
+        Ok(Some(Self {
+            project,
+            system_name,
+            vc_system_name,
+            mux_system_name,
+            clipboard_only,
+            clipboard_conflict,
+            update,
+            latest,
+            target,
+            command_file,
+            setup_mode,
+            environment_mode,
+            pixi_env,
+            pixi_manifest,
+            config_args,
+            build_targets,
+            test_task,
+            configure_only,
+            install,
+            force,
+            clean,
+            mrproper,
+            output_mode,
+            debug,
+            recursive,
+            isolated,
+            project_explicit,
+        }))
+    }
+
+    pub(super) fn json(&self) -> bool {
+        !self.output_mode.is_live()
+    }
+
+    pub(super) fn validate_recursive(&self) -> Result<(), String> {
+        if self.project_explicit
+            || self.system_name.is_some()
+            || self.target.is_some()
+            || self.command_file.is_some()
+            || self.configure_only
+            || !self.config_args.is_empty()
+            || !self.build_targets.is_empty()
+            || self.test_task.is_some()
+        {
+            return Err("--recursive supports automatic detection, --isolated, --force, --setup, --environment, --pixi-env, --erroronly and --json only".to_owned());
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_single(&self) -> Result<(), String> {
+        if self.configure_only && self.setup_mode == SetupMode::Never {
+            return Err("--configure conflicts with --setup never".to_owned());
+        }
+        // Validate incompatible command-line options before mutating a working copy.
+        if self.command_file.is_some() {
+            if !self.config_args.is_empty() {
+                return Err("--configure-arg cannot be combined with --commands".into());
+            }
+            if !self.build_targets.is_empty() || self.test_task.is_some() {
+                return Err("--recipe and --test-task cannot be combined with --commands".into());
+            }
+        }
+        if let Some(name) = self.system_name.as_deref()
+            && BuildSystem::parse(name).is_none()
+        {
+            return Err(format!("unsupported build system: {name}"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Option<Options>, String> {
+        Options::parse(args.iter().map(|arg| (*arg).to_owned()))
+    }
+
+    #[test]
+    fn help_includes_package_version_and_short_circuits_execution() {
+        assert!(usage().starts_with(concat!("build-wrapper ", env!("CARGO_PKG_VERSION"))));
+        assert!(parse(&["--update", "--help"]).unwrap().is_none());
+        assert!(parse(&["-h"]).unwrap().is_none());
+    }
+
+    #[test]
+    fn parses_configure_arguments_and_output_mode_without_execution() {
+        let options = parse(&["--configure", "--json", "--erroronly", "--", "-Dname=value"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(options.config_args, ["-Dname=value"]);
+        assert_eq!(options.output_mode, OutputMode::CaptureErrors);
+        assert!(options.configure_only);
+    }
+
+    #[test]
+    fn setup_always_implies_force_and_recursive_validation_is_separate() {
+        let options = parse(&["--setup", "always", "--recursive", "--target", "output"])
+            .unwrap()
+            .unwrap();
+        assert!(options.force);
+        assert!(options.validate_recursive().is_err());
+    }
 }

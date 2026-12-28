@@ -5,7 +5,9 @@
 use crate::process::OutputMode;
 use crate::{CommandSpec, Stage, StageResult, StageStatus, process, vc_system::git_revision};
 use std::path::Path;
+use std::sync::mpsc;
 use std::time::Instant;
+use threadpool::ThreadPool;
 
 struct Latest<'a> {
     project: &'a Path,
@@ -73,6 +75,10 @@ impl Latest<'_> {
         let cmd = CommandSpec::new("git").args(args.iter().copied());
         let stage =
             process::execute_stage_with_output(Stage::Latest, &cmd, self.project, self.mode);
+        self.record_step(stage, args)
+    }
+
+    fn record_step(&mut self, stage: StageResult, args: &[&str]) -> Result<(), String> {
         self.result.command = stage.command;
         self.result.exit_code = stage.exit_code;
         self.result.stdout.push_str(&stage.stdout);
@@ -113,6 +119,59 @@ impl Latest<'_> {
         Ok(())
     }
 
+    fn fetch_remotes(&mut self, remotes: &[&str]) -> Result<(), String> {
+        // Shallow history is shared by every remote; do not mutate it from
+        // concurrent fetches. Other fetches update disjoint ref namespaces.
+        let parallel =
+            remotes.len() > 1 && self.query(&["rev-parse", "--is-shallow-repository"])? == "false";
+        if !parallel {
+            for remote in remotes {
+                let stage = fetch_remote(self.project, self.mode, remote, false);
+                self.record_step(stage, &["fetch", remote])?;
+            }
+            return Ok(());
+        }
+
+        let pool = ThreadPool::new(remotes.len().min(4))
+            .map_err(|error| format!("cannot create Git fetch thread pool: {error}"))?;
+        let (sender, receiver) = mpsc::channel();
+        for (index, &remote) in remotes.iter().enumerate() {
+            let project = self.project.to_owned();
+            let remote = remote.to_owned();
+            let mode = self.mode;
+            let sender = sender.clone();
+            pool.execute(move || {
+                let stage = fetch_remote(&project, mode, &remote, true);
+                let _ = sender.send((index, stage));
+            })
+            .map_err(|error| format!("cannot queue Git fetch: {error}"))?;
+        }
+        // The channel is unbounded, so workers can send while join waits.
+        // Wait for all remotes before selecting from the fresh inventory.
+        drop(sender);
+        pool.join()
+            .map_err(|error| format!("Git fetch thread pool failed: {error}"))?;
+        let mut results: Vec<_> = receiver.into_iter().collect();
+        if results.len() != remotes.len() {
+            return Err("Git fetch thread pool returned incomplete results".into());
+        }
+        // Keep captured reports deterministic and preserve the first failing
+        // command even if another remote succeeded.
+        results.sort_unstable_by_key(|(index, _)| *index);
+        let mut failure = None;
+        for (index, stage) in results {
+            if let Err(error) = self.record_step(stage, &["fetch", remotes[index]]) {
+                failure.get_or_insert((error, self.result.command.clone(), self.result.exit_code));
+            }
+        }
+        if let Some((error, command, exit_code)) = failure {
+            self.result.command = command;
+            self.result.exit_code = exit_code;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn select(&mut self) -> Result<(), String> {
         self.ensure_clean()?;
         let current = self.query(&["branch", "--show-current"])?;
@@ -140,23 +199,7 @@ impl Latest<'_> {
                 );
             }
         }
-        // Fetch every heads ref even for single-branch clones and remotes
-        // marked skipFetchAll. Do not fetch/prune tags or other mappings.
-        for remote in &remotes {
-            let refspec = format!("+refs/heads/*:refs/remotes/{remote}/*");
-            self.step(&[
-                "fetch",
-                "--atomic",
-                "--prune",
-                "--no-tags",
-                "--no-prune-tags",
-                "--no-recurse-submodules",
-                "--refmap=",
-                "--",
-                remote,
-                &refspec,
-            ])?;
-        }
+        self.fetch_remotes(&remotes)?;
         let mut candidates = Vec::new();
         for remote in remotes {
             let prefix = format!("refs/remotes/{remote}/");
@@ -214,6 +257,9 @@ impl Latest<'_> {
             candidate.remote, candidate.branch
         )));
         self.ensure_clean()?;
+        if self.query(&["branch", "--show-current"])? != current {
+            return Err("Git branch changed during --latest; retry".into());
+        }
         let mut local = if candidate.matches_tracking(&current_tracking) {
             current.clone()
         } else {
@@ -235,29 +281,40 @@ impl Latest<'_> {
         }
         if exists {
             let reference = format!("refs/heads/{local}");
-            let ancestor =
-                self.git(&["merge-base", "--is-ancestor", &reference, &candidate.commit])?;
-            if !ancestor.status.success() {
-                return Err(format!(
-                    "local branch {local} is ahead of or diverged from {}; refusing to discard commits",
-                    candidate.reference
-                ));
+            let tip = self.query(&["rev-parse", "--verify", &reference])?;
+            if tip != candidate.commit {
+                let ancestor =
+                    self.git(&["merge-base", "--is-ancestor", &reference, &candidate.commit])?;
+                if !ancestor.status.success() {
+                    return Err(format!(
+                        "local branch {local} is ahead of or diverged from {}; refusing to discard commits",
+                        candidate.reference
+                    ));
+                }
             }
-            self.step(&[
-                "switch",
-                "--no-guess",
-                "--no-overwrite-ignore",
-                "--",
-                &local,
-            ])?;
+            if local != current {
+                self.step(&[
+                    "switch",
+                    "--no-guess",
+                    "--no-overwrite-ignore",
+                    "--",
+                    &local,
+                ])?;
+            }
             // No merge commit or rebase is allowed. Use the selected SHA,
             // not a ref that another fetch could advance during the switch.
-            self.step(&[
-                "merge",
-                "--ff-only",
-                "--no-overwrite-ignore",
-                &candidate.commit,
-            ])?;
+            if tip != candidate.commit {
+                self.step(&[
+                    "merge",
+                    "--ff-only",
+                    "--no-overwrite-ignore",
+                    &candidate.commit,
+                ])?;
+            } else if local == current {
+                self.note(&crate::progress::line(format_args!(
+                    "Already at selected commit"
+                )));
+            }
         } else {
             self.step(&[
                 "switch",
@@ -291,6 +348,55 @@ impl Latest<'_> {
         }
         Ok(())
     }
+}
+
+fn fetch_remote(project: &Path, mode: OutputMode, remote: &str, parallel: bool) -> StageResult {
+    let refspec = format!("+refs/heads/*:refs/remotes/{remote}/*");
+    // Explicit refspecs also cover narrow fetch configurations and remotes
+    // marked skipFetchAll. Never fetch/prune tags or other mappings.
+    let mut args = vec![
+        "fetch",
+        "--atomic",
+        "--prune",
+        "--no-tags",
+        "--no-prune-tags",
+        "--no-recurse-submodules",
+        "--refmap=",
+    ];
+    if parallel {
+        // No shared FETCH_HEAD, maintenance or commit-graph writers while
+        // independent remote ref transactions are running.
+        args.extend([
+            "--no-write-fetch-head",
+            "--no-auto-maintenance",
+            "--no-write-commit-graph",
+        ]);
+    }
+    args.extend(["--", remote, &refspec]);
+    let command = CommandSpec::new("git").args(args);
+    let start = crate::progress::line(format_args!("Fetching remote: {remote}"));
+    if mode.is_live() {
+        eprint!("{start}");
+    }
+    let mut stage = process::execute_stage_with_output(Stage::Latest, &command, project, mode);
+    let status = if stage.succeeded() {
+        "Succeeded"
+    } else {
+        "Failed"
+    };
+    let end = crate::progress::line(format_args!(
+        "Fetch {remote}: {status} ({} ms)",
+        stage.duration_ms
+    ));
+    if mode.is_live() {
+        eprint!("{end}");
+    }
+    stage.stderr.insert_str(0, &start);
+    if !stage.stderr.ends_with('\n') {
+        stage.stderr.push('\n');
+    }
+    stage.stderr.push_str(&end);
+    stage
 }
 
 struct Candidate<'a> {

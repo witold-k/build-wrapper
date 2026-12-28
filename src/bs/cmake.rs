@@ -76,9 +76,10 @@ impl Backend for Cmake {
         target: &Path,
         target_arg: &str,
     ) -> Result<Option<CommandSpec>, String> {
-        Ok(target.join("CMakeCache.txt").is_file().then(|| {
-            CommandSpec::new("cmake").args(["--build", target_arg, "--target", "clean"])
-        }))
+        Ok(target
+            .join("CMakeCache.txt")
+            .is_file()
+            .then(|| CommandSpec::new("cmake").args(["--build", target_arg, "--target", "clean"])))
     }
 
     fn clean_needs_configured_dir(&self) -> bool {

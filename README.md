@@ -164,6 +164,14 @@ and digests, not file contents.
 
 Receipts are written atomically after successful execution, only when source
 and configuration fingerprints remain stable before and after the pipeline.
+The wrapper's full executable digest is recorded separately from these
+inputs. For a successful Cargo self-install only, the receipt is bound to
+the new executable in the exact running wrapper's installation path,
+verified against the matching path-package installation registry. The next
+invocation still checks the schema, crate version, pipeline, all other
+inputs, output inventory and installation evidence. An unrelated wrapper
+replacement invalidates the receipt as before. Older receipt schemas are
+invalidated once when upgrading.
 A forced or stale run removes the old receipt before execution. Failure,
 missing output/installation evidence, changed inputs, a corrupt receipt or
 an unreadable fingerprint is a cache miss. Normal CLI output reports unavailable input probes and receipt-save failures.
@@ -429,6 +437,11 @@ anyb --latest --install
 `--latest` uses host Git to fetch every configured remote, explicitly retrieving
 all branch heads and pruning deleted remote-tracking branches, even with a
 narrow fetch refspec or `skipFetchAll`. It neither fetches nor prunes tags.
+For non-shallow repositories, up to four remote fetches run concurrently using
+[threadpool](https://github.com/witold-k/threadpool),
+without updating shared FETCH_HEAD or running concurrent automatic maintenance
+or commit-graph writes. Shallow repositories fetch sequentially. Each remote
+reports its start, result and elapsed milliseconds.
 Once every fetch succeeds, it selects the remote branch whose tip commit has
 the newest **committer timestamp**. Already-up-to-date branches participate;
 this does not mean only refs changed by the latest fetch. Symbolic remote HEAD
@@ -436,7 +449,8 @@ aliases are ignored. Ties prefer the current upstream, then current branch
 name, then `origin`, then lexical full ref order.
 
 The selected branch is checked out locally and fast-forwarded to the selected
-commit when necessary. New branches receive tracking configuration. When a
+commit when necessary. An already-selected branch at the same commit needs
+neither a switch nor a merge. New branches receive tracking configuration. When a
 same-named local branch tracks a different remote, a separate local branch
 `latest/<remote>/<branch>` preserves the existing tracking branch. An existing
 local branch that is ahead of or diverged from its selected remote is rejected
@@ -875,7 +889,10 @@ Independent destructive operations:
 
 | Module | Responsibility |
 | --- | --- |
-| `bin/build-wrapper.rs` / `cli/mod.rs` / `cli/args.rs` | Thin binary entry point, CLI parsing, recursive runs and reporting |
+| `bin/build-wrapper.rs` / `cli/mod.rs` | Thin binary and CLI entry points |
+| `cli/args.rs` | Typed invocation options, argument parsing, validation and help (including crate version) |
+| `cli/orchestrate.rs` / `cli/maintenance.rs` / `cli/recursive.rs` | Operation dispatch, update/clean and recursive workflows |
+| `cli/plan.rs` / `cli/pipeline.rs` / `cli/cache_control.rs` / `cli/report.rs` | Build preparation, cached execution and console/JSON reports |
 | `bs/project.rs` / `bs/install.rs` / `bs/conan.rs` | Project and target discovery, release planning and Conan preparation |
 | `bs/build_system.rs` / `bs/backend.rs` | Stable public facade, detection precedence and common backend interface |
 | `bs/{bitbake,cargo,cmake,conan,just,lake,make,maven,meson}.rs` | Backend-specific detection, commands, target directories, installation and clean policy |

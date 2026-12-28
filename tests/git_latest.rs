@@ -5,6 +5,7 @@
 
 use build_wrapper::{RunReport, Stage, StageStatus};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -286,4 +287,67 @@ fn rejects_incompatible_options_and_non_git_projects() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn latest_fetches_remotes_concurrently_and_skips_redundant_switch_and_merge() {
+    let r = Repos::new();
+    let expected = r.head();
+    // Both fetches must be able to prune stale packed refs in the same
+    // repository without interfering with one another or FETCH_HEAD.
+    for (remote, path) in [("origin", &r.origin), ("other", &r.other)] {
+        git(path, &["branch", "stale"]);
+        git(&r.checkout, &["fetch", remote]);
+        git(path, &["branch", "-D", "stale"]);
+    }
+    git(&r.checkout, &["pack-refs", "--all"]);
+    let fetch_head = fs::read(r.checkout.join(".git/FETCH_HEAD")).unwrap();
+    // Each local upload-pack waits for the other to start. A sequential
+    // fetch would time out; concurrent fetching needs no network or timing
+    // threshold to distinguish it from the old behavior.
+    for remote in ["origin", "other"] {
+        let peer = if remote == "origin" {
+            "other"
+        } else {
+            "origin"
+        };
+        let script = r.root.join(format!("upload-{remote}"));
+        let ready = r.root.join(format!("ready-{remote}"));
+        let peer_ready = r.root.join(format!("ready-{peer}"));
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ntouch '{}'\ni=0\nwhile [ ! -f '{}' ]; do\n  i=$((i + 1))\n  [ \"$i\" -lt 100 ] || exit 1\n  sleep 0.1\ndone\nexec git-upload-pack \"$@\"\n",
+                ready.display(),
+                peer_ready.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        git(
+            &r.checkout,
+            &[
+                "config",
+                &format!("remote.{remote}.uploadpack"),
+                script.to_str().unwrap(),
+            ],
+        );
+    }
+    // Even switching the already checked-out branch runs post-checkout.
+    let hook = r.checkout.join(".git/hooks/post-checkout");
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let result = report(r.run(&[]), true);
+    let latest = &result.stages[0];
+    assert_eq!(r.head(), expected);
+    assert_eq!(r.branch(), "main");
+    assert!(latest.stderr.contains("Fetch origin: Succeeded ("));
+    assert!(latest.stderr.contains("Fetch other: Succeeded ("));
+    assert!(latest.stderr.contains("Already at selected commit"));
+    assert_eq!(latest.command.as_ref().unwrap().args[0], "fetch");
+    assert!(git(&r.checkout, &["branch", "-r", "--list", "*/stale"]).is_empty());
+    assert_eq!(
+        fs::read(r.checkout.join(".git/FETCH_HEAD")).unwrap(),
+        fetch_head
+    );
 }

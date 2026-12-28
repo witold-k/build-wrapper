@@ -119,8 +119,7 @@ impl BltRunner {
             if self.commands.setup.is_none() {
                 return Err(BuildError::MissingSetupCommand);
             }
-        } else if self.commands.build.is_none()
-            && !(self.install_builds && self.install.is_some())
+        } else if self.commands.build.is_none() && !(self.install_builds && self.install.is_some())
         {
             return Err(BuildError::MissingBuildCommand);
         }

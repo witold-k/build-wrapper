@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Witold Kaminski
+
+use super::args::Options;
+use super::cache_control::invalidate_selected_cache;
+use super::plan::BuildPlan;
+use super::progress;
+use super::report::{print_json, print_stage_result};
+use crate::process::OutputMode;
+use crate::{BltRunner, BuildSystem, ExecutionEnvironment, RunReport};
+use std::path::Path;
+
+pub(super) fn execute(plan: &BuildPlan, options: &Options) -> Result<RunReport, String> {
+    let runner = &plan.runner;
+    let mode = options.output_mode;
+    if !runner.configure_only
+        && let (Some(system), Some(target)) = (plan.system, plan.target.as_deref())
+    {
+        run_cached_pipeline(
+            runner,
+            system,
+            target,
+            &plan.environment,
+            mode,
+            options.force,
+            options.debug,
+        )
+    } else {
+        run_pipeline(runner, &runner.project_dir, mode).map_err(|err| err.to_string())
+    }
+}
+
+pub(super) fn run_configure(runner: &BltRunner, output_mode: OutputMode) -> Result<bool, String> {
+    let project = runner.project_dir.as_path();
+    let json = !output_mode.is_live();
+    let setup = runner
+        .commands
+        .setup
+        .as_ref()
+        .ok_or("--configure requires a configured setup command")?;
+    let launch_error = |err| {
+        format!(
+            "cannot launch configure command {:?} {:?} in {}: {err}",
+            setup.program,
+            setup.args,
+            project.display()
+        )
+    };
+    let output =
+        crate::process::execute_with_output(setup, project, output_mode).map_err(launch_error)?;
+    if !json {
+        return Ok(output.status.success());
+    }
+    let report = serde_json::json!({
+        "command": setup,
+        "exit_code": output.status.code(),
+        "success": output.status.success(),
+        "stdout": String::from_utf8_lossy(&output.stdout),
+        "stderr": String::from_utf8_lossy(&output.stderr),
+    });
+    print_json(&report)?;
+    Ok(output.status.success())
+}
+
+fn run_cached_pipeline(
+    runner: &BltRunner,
+    system: BuildSystem,
+    target: &Path,
+    environment: &ExecutionEnvironment,
+    output_mode: OutputMode,
+    force: bool,
+    diagnostics: bool,
+) -> Result<RunReport, String> {
+    let json = !output_mode.is_live();
+    let started = std::time::Instant::now();
+    if diagnostics {
+        progress::emit(format_args!("Cache: Opening validation state"));
+    }
+    let cache = match crate::cache::ValidationCache::new(runner, system, target, environment) {
+        Ok(cache) => cache.with_diagnostics(diagnostics),
+        Err(err) => {
+            if !json || diagnostics {
+                progress::emit(format_args!("Cache unavailable: {err}"));
+            }
+            invalidate_selected_cache(&runner.project_dir, system, target);
+            return run_pipeline(runner, &runner.project_dir, output_mode)
+                .map_err(|err| err.to_string());
+        }
+    };
+    let mut before = None;
+    if force {
+        if diagnostics {
+            progress::emit(format_args!("Cache bypassed: --force"));
+        }
+    } else {
+        if diagnostics {
+            progress::emit(format_args!("Cache: Checking validation fingerprint"));
+        }
+        let (lookup, input) = cache.check();
+        before = input;
+        match lookup {
+            Ok(report) => {
+                if diagnostics {
+                    progress::emit(format_args!(
+                        "Cache hit ({} ms)",
+                        started.elapsed().as_millis()
+                    ));
+                }
+                if !json {
+                    for stage in &report.stages {
+                        print_stage_result(stage, &runner.project_dir);
+                    }
+                }
+                return Ok(report);
+            }
+            Err(err) if diagnostics => progress::emit(format_args!(
+                "Cache miss: {err} ({} ms)",
+                started.elapsed().as_millis()
+            )),
+            Err(_) => {}
+        }
+    }
+    cache
+        .clear()
+        .map_err(|err| format!("cannot invalidate validation receipt: {err}"))?;
+    let before = match before {
+        Some(input) => Ok(input),
+        None => {
+            if diagnostics {
+                progress::emit(format_args!("Cache: Fingerprinting build inputs"));
+            }
+            cache.input_before()
+        }
+    };
+    if let Err(err) = &before
+        && (!json || diagnostics)
+    {
+        progress::emit(format_args!("Cache input unavailable: {err}"));
+    }
+    let report =
+        run_pipeline(runner, &runner.project_dir, output_mode).map_err(|err| err.to_string())?;
+    if report.succeeded()
+        && let Ok(before) = before
+    {
+        if diagnostics {
+            progress::emit(format_args!("Cache: Fingerprinting validated outputs"));
+        }
+        match cache.save(Some(&before), &report) {
+            Ok(()) if diagnostics => progress::emit(format_args!("Validation receipt saved")),
+            Err(err) if !json || diagnostics => {
+                progress::emit(format_args!("Validation receipt not saved: {err}"))
+            }
+            _ => {}
+        }
+    }
+    Ok(report)
+}
+
+fn run_pipeline(
+    runner: &BltRunner,
+    project: &Path,
+    mode: OutputMode,
+) -> Result<crate::RunReport, crate::BuildError> {
+    runner.run_with_output_mode(
+        mode,
+        |stage| {
+            if mode.is_live() {
+                progress::emit(format_args!("{stage:?}: Running"));
+            }
+        },
+        |result| {
+            if mode.is_live() {
+                print_stage_result(result, project);
+            }
+        },
+    )
+}

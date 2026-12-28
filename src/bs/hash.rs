@@ -88,6 +88,8 @@ fn sample(reader: &mut (impl Read + Seek), len: u64) -> io::Result<[u8; 32]> {
 /// metadata cannot be substituted for an exact executable content identity.
 pub(crate) fn full_file_hash(path: &Path) -> io::Result<[u8; 32]> {
     let mut file = File::open(path)?;
+    let before = file.metadata()?;
+    verify_same_file(&before, &fs::metadata(path)?)?;
     let mut hash = Sha256::new();
     let mut buffer = [0; 65536];
     loop {
@@ -97,6 +99,8 @@ pub(crate) fn full_file_hash(path: &Path) -> io::Result<[u8; 32]> {
         }
         hash.update(&buffer[..read]);
     }
+    verify_same_file(&before, &file.metadata()?)?;
+    verify_same_file(&before, &fs::metadata(path)?)?;
     Ok(hash.finalize().into())
 }
 

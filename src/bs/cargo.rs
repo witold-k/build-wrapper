@@ -112,6 +112,10 @@ impl Backend for Cargo {
         _target: &Path,
         target_arg: &str,
     ) -> Result<Option<CommandSpec>, String> {
-        Ok(Some(CommandSpec::new("cargo").args(["clean", "--target-dir", target_arg])))
+        Ok(Some(CommandSpec::new("cargo").args([
+            "clean",
+            "--target-dir",
+            target_arg,
+        ])))
     }
 }

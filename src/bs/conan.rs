@@ -2,7 +2,9 @@
 // Copyright (c) 2026 Witold Kaminski
 
 use super::backend::{Backend, append_setup_args};
-use crate::{BltRunner, BuildCommands, BuildConfig, BuildSystem, CommandSpec, ExecutionEnvironment};
+use crate::{
+    BltRunner, BuildCommands, BuildConfig, BuildSystem, CommandSpec, ExecutionEnvironment,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -28,28 +30,20 @@ impl Backend for Conan {
         ]);
         // A text-only recipe describes dependencies, not build logic.
         let build = project.join("conanfile.py").is_file().then(|| {
-            CommandSpec::new("conan").args([
-                "build",
-                ".",
-                "--output-folder",
-                &t,
-                "--build=missing",
-            ])
+            CommandSpec::new("conan").args(["build", ".", "--output-folder", &t, "--build=missing"])
         });
         // Conan drives the build, but projects using Meson should
         // expose Meson's tests as a separate BLT stage. Check the
         // generated test inventory after the Conan build completes.
-        let test = project.join("meson.build").is_file().then(|| {
-            CommandSpec {
-                when_meson_tests: Some(target.join("meson/meson-info/intro-tests.json")),
-                ..CommandSpec::new("meson").args([
-                    "test".to_owned(),
-                    "-C".to_owned(),
-                    target.join("meson").to_string_lossy().into_owned(),
-                    "--no-rebuild".to_owned(),
-                    "--print-errorlogs".to_owned(),
-                ])
-            }
+        let test = project.join("meson.build").is_file().then(|| CommandSpec {
+            when_meson_tests: Some(target.join("meson/meson-info/intro-tests.json")),
+            ..CommandSpec::new("meson").args([
+                "test".to_owned(),
+                "-C".to_owned(),
+                target.join("meson").to_string_lossy().into_owned(),
+                "--no-rebuild".to_owned(),
+                "--print-errorlogs".to_owned(),
+            ])
         });
         BuildCommands {
             setup: Some(setup),
@@ -87,10 +81,12 @@ impl Backend for Conan {
             .expect("Conan Python recipe has a build command")
             .args
             .extend(release.map(str::to_owned));
-        Some(CommandSpec::new("conan")
-            .args(["export-pkg", ".", "--output-folder", target_arg])
-            .args(config.setup_args.clone())
-            .args(release))
+        Some(
+            CommandSpec::new("conan")
+                .args(["export-pkg", ".", "--output-folder", target_arg])
+                .args(config.setup_args.clone())
+                .args(release),
+        )
     }
 
     fn clean_command(
@@ -104,7 +100,9 @@ impl Backend for Conan {
         }
         let nested = super::clean::validate_target(project, &target.join("meson"))?;
         let nested = nested.to_str().ok_or("Meson target is not UTF-8")?;
-        Ok(Some(CommandSpec::new("meson").args(["compile", "-C", nested, "--clean"])))
+        Ok(Some(
+            CommandSpec::new("meson").args(["compile", "-C", nested, "--clean"]),
+        ))
     }
 
     fn clean_needs_configured_dir(&self) -> bool {

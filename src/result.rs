@@ -51,7 +51,10 @@ pub struct StageResult {
 
 impl StageResult {
     pub fn succeeded(&self) -> bool {
-        matches!(self.status, StageStatus::Succeeded | StageStatus::Skipped | StageStatus::UpToDate)
+        matches!(
+            self.status,
+            StageStatus::Succeeded | StageStatus::Skipped | StageStatus::UpToDate
+        )
     }
 }
 

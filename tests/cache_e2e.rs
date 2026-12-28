@@ -56,11 +56,15 @@ impl Fixture {
     }
 
     fn live_command(&self) -> Command {
+        self.live_command_for(std::path::Path::new(env!("CARGO_BIN_EXE_build-wrapper")))
+    }
+
+    fn live_command_for(&self, executable: &std::path::Path) -> Command {
         let mut path = vec![self.root.join("bin")];
         path.extend(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_default(),
         ));
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_build-wrapper"));
+        let mut cmd = Command::new(executable);
         cmd.current_dir(&self.project)
             .env("HOME", self.root.join("home"))
             .env("CARGO_HOME", self.root.join("cargo-home"))
@@ -325,6 +329,110 @@ fn actual_cargo_install_reuses_validation_and_detects_missing_binary() {
     f.run(&["--clean"]);
     assert!(!f.receipt().exists());
     assert_executed(f.run(&args));
+}
+
+// Change the full executable digest without changing its behavior. Copying
+// a real wrapper and appending bytes to the executable works on Linux and
+// lets the regression exercise the actual CLI and receipt across processes.
+#[cfg(target_os = "linux")]
+#[test]
+fn cargo_self_install_hands_receipt_only_to_the_installed_wrapper() {
+    use std::io::Write;
+    let f = Fixture::new();
+    f.file(
+        "Cargo.toml",
+        "[package]\nname='build-wrapper'\nversion='0.1.0'\n",
+    );
+    let installed = f.root.join("installed/bin/build-wrapper");
+    let payload = f.root.join("replacement");
+    fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    // Copy executable files in a separate process, so parallel tests in
+    // this process cannot inherit their open-for-write descriptors.
+    let copy_executable = |source: &std::path::Path, destination: &std::path::Path| {
+        let output = Command::new("cp")
+            .arg(source)
+            .arg(destination)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    let original = std::path::Path::new(env!("CARGO_BIN_EXE_build-wrapper"));
+    copy_executable(original, &installed);
+    copy_executable(&installed, &payload);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&payload)
+        .unwrap()
+        .write_all(b"replacement identity")
+        .unwrap();
+    let metadata = serde_json::json!({
+        "target_directory": f.project.join("target"),
+        "workspace_root": f.project,
+        "packages": [{"manifest_path": f.project.join("Cargo.toml"), "source": null}]
+    });
+    f.tool("cargo", &format!(r#"
+case "$1" in
+metadata) printf '%s\n' '{metadata}'; exit 0;;
+-V) printf 'cargo 1.99\n'; exit 0;;
+esac
+echo "$1" >> "$CALLS"
+test ! -f "$FAIL"
+case "$1" in
+install)
+    mkdir -p target "$ARTIFACT_ROOT/bin"
+    echo artifact > target/artifact
+    cp "$WRAPPER_PAYLOAD" "$ARTIFACT_ROOT/bin/replacement"
+    mv "$ARTIFACT_ROOT/bin/replacement" "$ARTIFACT_ROOT/bin/build-wrapper"
+    printf '{{"installs":{{"build-wrapper 0.1.0 (path+file://%s)":{{"bins":["build-wrapper"]}}}}}}\n' "$PWD" > "$ARTIFACT_ROOT/.crates2.json"
+    ;;
+esac"#));
+    let run = |executable: &std::path::Path| {
+        // Other tests in this process may fork while a writable descriptor
+        // for a freshly copied executable is open. Linux can transiently
+        // reject exec with ETXTBSY until the forked child closes it on exec.
+        // Retry only that launch error, never a failed wrapper invocation.
+        for attempt in 0..50 {
+            match f
+                .live_command_for(executable)
+                .env("WRAPPER_PAYLOAD", &payload)
+                .args(["--json", "--install"])
+                .output()
+            {
+                Ok(output) => return report(output, true),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 49 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => panic!("cannot launch {}: {error}", executable.display()),
+            }
+        }
+        unreachable!("bounded executable launch retry")
+    };
+    assert_executed(run(&installed));
+    assert!(f.receipt().is_file());
+    assert_eq!(fs::read(&installed).unwrap(), fs::read(&payload).unwrap());
+    let calls = f.calls();
+    let result = run(&installed);
+    assert_eq!(status(&result, Stage::Test), StageStatus::UpToDate);
+    assert_eq!(status(&result, Stage::Install), StageStatus::UpToDate);
+    assert_eq!(f.calls(), calls);
+
+    // A wrapper launched from another location must not adopt the digest
+    // of an installed executable merely because the package names match.
+    let alternate = f.root.join("alternate-wrapper");
+    copy_executable(original, &alternate);
+    assert_executed(run(&alternate));
+    let calls = f.calls();
+    assert_eq!(status(&run(&alternate), Stage::Test), StageStatus::UpToDate);
+    assert_eq!(f.calls(), calls);
+    // Replacing an unrelated running executable outside the path install
+    // continues to invalidate its receipt even when source/outputs match.
+    let alternate_replacement = f.root.join("alternate-replacement");
+    copy_executable(&payload, &alternate_replacement);
+    fs::rename(&alternate_replacement, &alternate).unwrap();
+    assert_executed(run(&alternate));
+    assert_eq!(status(&run(&alternate), Stage::Test), StageStatus::UpToDate);
 }
 
 #[test]
