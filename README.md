@@ -245,7 +245,11 @@ Source files, tool executables and Conan extension code retain metadata checks.
   and selected Rustup/Elan toolchain versions.
 - The output inventory (file paths, size, permissions and modification/change
   timestamps), plus the local dependency-cache inventory for Maven and
-  Conan-driven builds.
+  Conan-driven builds. Cargo retains native debug/release and cross-target
+  profile trees, root files and symlinks. When those conventional directories
+  are present, unrelated real top-level directories are excluded; symlinks
+  into them from retained output trees still prevent receipt creation. An
+  unfamiliar layout falls back to the full output inventory.
 - On installation: Cargo's matching path-package registry entry and installed
   binaries, CMake's installation manifest, Meson's installation log or
   Conan's local package-store inventory.
@@ -275,8 +279,11 @@ run rather than falling back to an unbounded scan. A
 dangling symlink in a published Conan inventory is recorded as such; an
 unreadable inventory fails conservatively with the affected path.
 Output inventories remain conservative: unrelated artifacts in a shared
-target directory can trigger a cache miss. Prefer a per-project output
-directory (for example `-i` for Cargo, CMake or Meson) to avoid this cost.
+build profile can trigger a cache miss. Independent data directories under
+Cargo's target root (for example saved experiment reports or qualification
+inputs) do not affect receipts when a conventional Cargo layout is present.
+Prefer a per-project output directory (for example `-i` for Cargo, CMake or
+Meson) to avoid shared-output invalidations.
 Use `--debug` to display cache diagnostics (including hit/miss and phase timings).
 Without it, a cache hit reports a single `Nothing to do.` line after detection
 and any requested version-control operations.
@@ -296,7 +303,7 @@ compilation remains enabled; `--force` is not a full clean rebuild.
 
 | Backend | Output evidence | Installation evidence |
 | --- | --- | --- |
-| Cargo | Resolved target directory | Matching local-package record and binaries |
+| Cargo | Resolved target directory, scoped to native/cross-target Cargo profile trees and root files/links when recognizable | Matching local-package record and binaries |
 | CMake | Selected build directory | Installed files from `install_manifest.txt` |
 | Meson | Selected build directory | Installed files from `meson-logs/install-log.txt` |
 | Conan | Selected output folder and local package inventory | Local Conan package store |

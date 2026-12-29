@@ -19,7 +19,7 @@ use std::time::Instant;
 
 const CACHE_DIR: &str = ".build-wrapper-cache";
 const STATE: &str = "state.json";
-const SCHEMA: u32 = 8;
+const SCHEMA: u32 = 9;
 const SAMPLES: &str = "samples-v1.json";
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
@@ -164,6 +164,67 @@ fn optional_tree(hash: &mut Hash, root: &Path, content: bool) -> Fallible<usize>
             Ok(0)
         }
         Err(err) => Err(err.into()),
+    }
+}
+
+/// Built-in Cargo commands use the dev/test (debug) and release profiles.
+/// Keep both native trees and any cross-target trees with those profiles:
+/// host build scripts and dependencies may also be present. Root files and
+/// symlinks remain evidence. Other real top-level directories can contain
+/// arbitrary user data, not Cargo build artifacts; do not walk them.
+///
+/// Fall back to the full inventory when no conventional layout is evident.
+/// Never follow directory symlinks while discovering profile trees, and let
+/// the strict inventory reject links from retained trees into excluded data.
+fn cargo_output_tree(hash: &mut Hash, root: &Path) -> Fallible<usize> {
+    if !fs::symlink_metadata(root)?.is_dir() {
+        return Err("expected a real Cargo output directory".into());
+    }
+    let profiles = ["debug", "release"];
+    let mut excluded = Vec::new();
+    let mut conventional = false;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        if matches!(name.to_str(), Some("debug" | "release")) {
+            conventional = true;
+            continue;
+        }
+        // These are already excluded by inventory_tree. Do not probe them.
+        if matches!(
+            name.to_str(),
+            Some(".git" | ".hg" | ".svn" | ".bzr" | ".pijul" | CACHE_DIR | ".pixi")
+        ) {
+            excluded.push(path);
+            continue;
+        }
+        let mut cross_target = false;
+        for profile in profiles {
+            // Existence (even of a symlink) is enough to retain a potential
+            // profile. The inventory, not this discovery, validates it.
+            match fs::symlink_metadata(path.join(profile)) {
+                Ok(_) => {
+                    cross_target = true;
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        if cross_target {
+            conventional = true;
+        } else {
+            excluded.push(path);
+        }
+    }
+    if conventional {
+        tree(hash, root, &excluded, false)
+    } else {
+        tree(hash, root, &[], false)
     }
 }
 
@@ -1501,7 +1562,11 @@ impl<'a> ValidationCache<'a> {
         let mut output = Hash::default();
         let mut count = 0;
         for path in self.outputs() {
-            count += optional_tree(&mut output, &path, false)?;
+            count += if self.system == BuildSystem::Cargo {
+                cargo_output_tree(&mut output, &path)?
+            } else {
+                optional_tree(&mut output, &path, false)?
+            };
         }
         if count == 0 {
             return Err("no output evidence".into());

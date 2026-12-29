@@ -351,6 +351,166 @@ fn actual_cargo_install_reuses_validation_and_detects_missing_binary() {
     assert_executed(f.run(&args));
 }
 
+#[test]
+fn cargo_cache_excludes_unrelated_target_directories_without_following_links() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new();
+    f.file(
+        "Cargo.toml",
+        "[package]\nname='cache-inventory'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    f.file("src/main.rs", "fn main() {}\n");
+    // Match the reported failure: a qualification work directory in target,
+    // linking to a source document directory outside the Cargo output root.
+    let external = f.root.join("documents");
+    fs::create_dir(&external).unwrap();
+    fs::write(external.join("source.md"), "original document").unwrap();
+    f.file("target/independent-work/user-input/report.json", "{}");
+    let link = f.project.join("target/independent-work/user-input/document");
+    symlink(&external, &link).unwrap();
+
+    // Include a representative cross target layout without needing another
+    // Rust target installed on the test runner.
+    f.file(
+        "target/aarch64-unknown-linux-gnu/release/deps/probe",
+        "cross artifact",
+    );
+    f.file("target/debug/deps/probe", "host debug artifact");
+
+    let args = ["--install"];
+    let first = f.command().args(args).arg("--debug").output().unwrap();
+    let diagnostics = json_debug(&first);
+    assert_executed(report(first, true));
+    assert!(
+        diagnostics.contains("Validation receipt saved"),
+        "{diagnostics}"
+    );
+    assert_hit(&f, &args, true);
+    assert_eq!(fs::read_link(&link).unwrap(), external);
+
+    // Independent data changes neither invalidate the receipt nor require
+    // traversal of the external directory.
+    f.file("target/independent-work/user-input/report.json", "changed");
+    fs::write(external.join("source.md"), "revised document").unwrap();
+    f.file("target/another-independent-run/result.json", "{}");
+    assert_hit(&f, &args, true);
+
+    // Real output changes still force validation, even in a cross target,
+    // in the native debug tree, or in the selected native release tree.
+    f.file("target/aarch64-unknown-linux-gnu/release/deps/probe", "changed");
+    assert_executed(f.run(&args));
+    assert_hit(&f, &args, true);
+    fs::remove_file(f.project.join("target/debug/deps/probe")).unwrap();
+    assert_executed(f.run(&args));
+    assert_hit(&f, &args, true);
+    f.file("target/release/deps/output-probe", "new artifact");
+    assert_executed(f.run(&args));
+    assert_hit(&f, &args, true);
+    fs::remove_file(f.project.join("target/release/deps/output-probe")).unwrap();
+    assert_executed(f.run(&args));
+    assert_hit(&f, &args, true);
+
+    // A symlink in a real output tree is still rejected, whether its
+    // destination is external or an excluded part of the target directory.
+    let output_link = f.project.join("target/release/deps/document");
+    for destination in [
+        external,
+        f.project.join("target/independent-work/user-input"),
+    ] {
+        symlink(destination, &output_link).unwrap();
+        let result = f.command().args(args).arg("--debug").output().unwrap();
+        let diagnostics = json_debug(&result);
+        assert_executed(report(result, true));
+        assert!(
+            diagnostics.contains("Validation receipt not saved: untracked directory symlink"),
+            "{diagnostics}"
+        );
+        assert!(!f.receipt().exists());
+        fs::remove_file(&output_link).unwrap();
+        assert_executed(f.run(&args));
+        assert_hit(&f, &args, true);
+    }
+
+    // Source discovery remains strict, including links outside the project.
+    symlink(
+        f.root.join("documents"),
+        f.project.join("source-directory"),
+    )
+    .unwrap();
+    let result = f.command().args(args).arg("--debug").output().unwrap();
+    let diagnostics = json_debug(&result);
+    assert_executed(report(result, true));
+    assert!(
+        diagnostics.contains("Cache input unavailable: untracked directory symlink"),
+        "{diagnostics}"
+    );
+    assert!(!f.receipt().exists());
+}
+
+#[test]
+fn cargo_unrecognized_output_layout_retains_conservative_inventory() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new();
+    f.file("Cargo.toml", "[package]\nname='cache-stub'\nversion='0.1.0'\n");
+    let metadata = serde_json::json!({
+        "target_directory": f.project.join("target"),
+        "workspace_root": f.project,
+        "packages": [{"manifest_path": f.project.join("Cargo.toml"), "source": null}]
+    });
+    f.tool("cargo", &format!(r#"
+case "$1" in
+metadata) printf '%s\n' '{metadata}'; exit 0;;
+-V) printf 'cargo 1.99\n'; exit 0;;
+esac
+echo "$1" >> "$CALLS"
+mkdir -p target/custom-layout
+echo artifact > target/custom-layout/artifact"#));
+    assert_executed(f.run(&[]));
+    assert_hit(&f, &[], false);
+    f.file("target/custom-layout/artifact", "changed");
+    assert_executed(f.run(&[]));
+    assert_hit(&f, &[], false);
+
+    symlink(
+        f.root.join("home"),
+        f.project.join("target/custom-layout/document"),
+    )
+    .unwrap();
+    let result = f.command().arg("--debug").output().unwrap();
+    let diagnostics = json_debug(&result);
+    assert_executed(report(result, true));
+    assert!(
+        diagnostics.contains("Validation receipt not saved: untracked directory symlink"),
+        "{diagnostics}"
+    );
+    assert!(!f.receipt().exists());
+}
+
+#[test]
+fn non_cargo_output_inventory_still_rejects_external_directory_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new();
+    f.file("Makefile", "all:\n");
+    f.tool("make", "mkdir -p build; echo artifact > build/artifact");
+    f.file("build/independent-work/report.json", "{}");
+    symlink(
+        f.root.join("home"),
+        f.project.join("build/independent-work/document"),
+    )
+    .unwrap();
+    let result = f.command().arg("--debug").output().unwrap();
+    let diagnostics = json_debug(&result);
+    assert_executed(report(result, true));
+    assert!(
+        diagnostics.contains("Validation receipt not saved: untracked directory symlink"),
+        "{diagnostics}"
+    );
+    assert!(!f.receipt().exists());
+}
+
 // Change the full executable digest without changing its behavior. Copying
 // a real wrapper and appending bytes to the executable works on Linux and
 // lets the regression exercise the actual CLI and receipt across processes.
