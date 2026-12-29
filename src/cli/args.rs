@@ -91,6 +91,10 @@ OPTIONS:
     --recipe RECIPE
         BitBake recipe or image; repeat for multiple targets.
 
+    --test
+        Run only the test command, bypassing cached validation. Use an existing
+        build directory for CTest, Meson and Conan.
+
     --test-task TASK
         Optional BitBake task to execute after a successful build.
 
@@ -116,7 +120,7 @@ OPTIONS:
         Recursive mode emits one aggregate report.
 
 RECURSIVE MODE:
-    Supports --isolated, --force, --setup, --no-setup, --environment, --pixi-env, --debug and --json.
+    Supports --test, --isolated, --force, --setup, --no-setup, --environment, --pixi-env, --debug and --json.
     Single-project overrides and --configure are not supported.
     Skips .products, .git, .lake, .pixi, target, build, node_modules,
     .build-wrapper-cache and directory symlinks.
@@ -166,6 +170,7 @@ pub(super) struct Options {
     pub(super) config_args: Vec<String>,
     pub(super) build_targets: Vec<String>,
     pub(super) test_task: Option<String>,
+    pub(super) test_only: bool,
     pub(super) configure_only: bool,
     pub(super) install: bool,
     pub(super) force: bool,
@@ -197,6 +202,7 @@ impl Options {
         let mut config_args = Vec::new();
         let mut build_targets = Vec::new();
         let mut test_task = None;
+        let mut test_only = false;
         let mut configure_only = false;
         let mut install = false;
         let mut force = false;
@@ -281,6 +287,7 @@ impl Options {
                 "--recipe" => build_targets.push(take_value(&mut args, &arg)?),
                 "--test-task" => test_task = Some(take_value(&mut args, &arg)?),
                 "--configure-arg" => config_args.push(take_value(&mut args, &arg)?),
+                "--test" => test_only = true,
                 "--configure" => configure_only = true,
                 "--install" => install = true,
                 "--force" => force = true,
@@ -299,6 +306,12 @@ impl Options {
         }
         let output_mode = OutputMode::from_flags(json, error_only);
         force |= setup_mode == SetupMode::Always;
+        if test_only
+            && (configure_only || install || clean || mrproper || update.is_some() || latest
+                || setup_mode == SetupMode::Always || !config_args.is_empty())
+        {
+            return Err("--test cannot be combined with configuration, installation, cleaning or updates".into());
+        }
         if (clean || mrproper)
             && (configure_only
                 || install
@@ -364,6 +377,7 @@ impl Options {
             config_args,
             build_targets,
             test_task,
+            test_only,
             configure_only,
             install,
             force,
@@ -391,7 +405,7 @@ impl Options {
             || !self.build_targets.is_empty()
             || self.test_task.is_some()
         {
-            return Err("--recursive supports automatic detection, --isolated, --force, --setup, --environment, --pixi-env, --erroronly and --json only".to_owned());
+            return Err("--recursive supports automatic detection, --test, --isolated, --force, --setup, --environment, --pixi-env, --erroronly and --json only".to_owned());
         }
         Ok(())
     }
@@ -441,6 +455,15 @@ mod tests {
         assert_eq!(options.config_args, ["-Dname=value"]);
         assert_eq!(options.output_mode, OutputMode::CaptureErrors);
         assert!(options.configure_only);
+    }
+
+    #[test]
+    fn test_only_rejects_conflicting_actions() {
+        for flag in ["--install", "--configure", "--clean", "--mrproper", "--update", "--latest"] {
+            assert!(parse(&["--test", flag]).is_err(), "{flag}");
+        }
+        assert!(parse(&["--test", "--setup", "always"]).is_err());
+        assert!(parse(&["--test", "--recursive"]).unwrap().unwrap().test_only);
     }
 
     #[test]

@@ -13,6 +13,24 @@ use std::path::Path;
 pub(super) fn execute(plan: &BuildPlan, options: &Options) -> Result<RunReport, String> {
     let runner = &plan.runner;
     let mode = options.output_mode;
+    if options.test_only {
+        let test = runner.commands.test.as_ref().ok_or(
+            "--test requires a test command; use --commands or specify a BitBake --test-task",
+        )?;
+        if !runner.command_enabled(test)? {
+            return Err("--test found no enabled tests; check the configured build directory".into());
+        }
+        if mode.is_live() {
+            progress::emit(format_args!("Test: Running"));
+        }
+        let result = crate::process::execute_stage_with_output(
+            Stage::Test, test, &runner.project_dir, mode,
+        );
+        if mode.is_live() {
+            print_stage_result(&result, &runner.project_dir);
+        }
+        return Ok(RunReport { stages: vec![result] });
+    }
     if !runner.configure_only
         && let (Some(system), Some(target)) = (plan.system, plan.target.as_deref())
     {

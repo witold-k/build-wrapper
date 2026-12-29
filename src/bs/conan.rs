@@ -110,6 +110,38 @@ impl Backend for Conan {
     }
 }
 
+/// Test an existing native build. Conan's package consumer test requires
+/// a package reference and is a separate operation from project tests.
+pub(crate) fn native_test(project: &Path, target: &Path) -> Result<CommandSpec, String> {
+    let root = project.join(target);
+    let mut found = None;
+    for dir in [
+        root.clone(),
+        root.join("meson"),
+        root.join("cmake"),
+        root.join("build"),
+        root.join("build/Release"),
+        root.join("build/Debug"),
+        root.join("build/RelWithDebInfo"),
+        root.join("build/MinSizeRel"),
+    ] {
+        for (marker, system) in [
+            ("meson-info/intro-tests.json", BuildSystem::Meson),
+            ("CTestTestfile.cmake", BuildSystem::Cmake),
+        ] {
+            if dir.join(marker).is_file() {
+                if found.is_some() {
+                    return Err("multiple Conan test builds; select one with --system cmake or meson and --target DIR".into());
+                }
+                found = system.commands(project, &dir).test;
+            }
+        }
+    }
+    found.ok_or_else(|| {
+        "no configured Conan test build; build first or specify --target DIR or --commands FILE".into()
+    })
+}
+
 pub(super) fn has_text_recipe(dir: &Path) -> bool {
     dir.join("conanfile.txt").is_file()
 }

@@ -275,7 +275,7 @@ impl BltRunner {
         }
     }
 
-    fn command_enabled(&self, cmd: &CommandSpec) -> Result<bool, String> {
+    pub(crate) fn command_enabled(&self, cmd: &CommandSpec) -> Result<bool, String> {
         if let Some(inventory) = &cmd.when_meson_tests {
             let path = self.project_dir.join(inventory);
             // If Conan did not configure a Meson build, no Meson test stage

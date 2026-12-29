@@ -179,6 +179,31 @@ PREPARE (optional) → SETUP (optional) → BUILD (required) → LINT (optional)
 
 A failure stops subsequent stages. Missing optional commands are reported as `skipped`; stages not reached because of a failure are `not_run`.
 
+## Run tests only
+
+```sh
+anyb --test
+anyb --test --target build/install-release
+anyb --test --system cmake --target build/build/Debug --json
+```
+
+`--test` runs the test stage on every invocation, bypassing validation receipts,
+setup, build, lint and installation. The native tool may still compile tests.
+Use an existing build for Meson (`--no-rebuild`) and CTest. Missing or empty
+Meson inventories and CTest runs with no tests are errors in this mode.
+
+The command is `cargo test`, `ctest`, `meson test`, `mvn test`, `make test`,
+`just test` or `lake test`. BitBake needs `--recipe NAME --test-task TASK`.
+Custom `--commands` profiles need only a `test` entry. Pixi and `--recursive`
+are supported. Run updates and installation separately.
+
+For Conan, the wrapper runs Meson or CTest directly. It looks for a configured
+test tree in the output folder, its `meson`, `cmake` or `build` subdirectory,
+or a standard CMake configuration under `build`. For multiple or custom layouts,
+pass `--system meson` or `--system cmake` and the exact `--target DIR`.
+This skips Conan dependency resolution, recipe execution and package consumer
+testing (`conan test`).
+
 ## Incremental validation and installation
 
 The CLI reuses the last successful validation for an unchanged built-in
@@ -882,7 +907,7 @@ build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
               [--update [REMOTE] | --latest] [--vc-system SYSTEM]
               [--cb [--mux-system SYSTEM]] [--clean | --mrproper]
               [--configure-arg ARG] [--configure -- ARGS...]
-              [--install] [--force] [-i | --isolated] [-r | --recursive [DIR]]
+              [--install | --test] [--force] [-i | --isolated] [-r | --recursive [DIR]]
               [--no-setup] [--recipe RECIPE] [--test-task TASK] [--json]
 ```
 
@@ -902,6 +927,7 @@ build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
 | `-i`, `--isolated` | Select a mirrored external build directory (Cargo, CMake, Meson) |
 | `-r [DIR]`, `--recursive [DIR]` | Discover and build projects sequentially |
 | `--install` | Validate a release build and install on success (Cargo, CMake, Meson, Conan) |
+| `--test` | Run only the test command, even after a cached success |
 | `--force` | Bypass the validation receipt and execute the full requested pipeline |
 | `--clean` | Remove the selected output directory and run native clean without building |
 | `--mrproper` | Destructively clean outputs and reset the entire Git source tree including submodules |

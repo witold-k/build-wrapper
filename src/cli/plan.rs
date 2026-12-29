@@ -40,10 +40,10 @@ pub(super) fn prepare_build(options: &Options) -> Result<BuildPlan, String> {
         pixi_env.as_deref(),
         pixi_manifest.as_deref(),
     )?;
-    if configure_only || command_file.is_some() {
+    if configure_only || (command_file.is_some() && !options.test_only) {
         invalidate_cache(project);
     }
-    if command_file.is_some()
+    if !options.test_only && command_file.is_some()
         && let Some(system) = system_name
             .as_deref()
             .and_then(BuildSystem::parse)
@@ -78,6 +78,7 @@ pub(super) fn prepare_build(options: &Options) -> Result<BuildPlan, String> {
             );
         }
         if system == BuildSystem::Conan
+            && !options.test_only
             && !configure_only
             && !project.join("conanfile.py").is_file()
         {
@@ -99,6 +100,9 @@ pub(super) fn prepare_build(options: &Options) -> Result<BuildPlan, String> {
         config.build_targets = options.build_targets.clone();
         config.test_task = options.test_task.clone();
         let mut commands = system.commands_with_config(&config)?;
+        if options.test_only {
+            return test_plan(system, &config, commands, environment);
+        }
         if install {
             install_command =
                 Some(environment.wrap_command(release_install(system, &config, &mut commands)?)?);
@@ -179,6 +183,9 @@ pub(super) fn prepare_recursive(
     }
     let target = select_target(project, system, None, options.isolated, &environment)?;
     let mut commands = system.commands(project, &target);
+    if options.test_only {
+        return test_plan(system, &BuildConfig::new(project, target), commands, environment);
+    }
     let mut prepare = None;
     if let Some((cmd, native_file)) = conan_meson_prepare(project, system, &target) {
         commands
@@ -209,6 +216,36 @@ pub(super) fn prepare_recursive(
         runner,
         system: Some(system),
         target: Some(target),
+        environment,
+    })
+}
+
+// Resolve the test command before Pixi wrapping and without Conan bootstrap.
+fn test_plan(
+    system: BuildSystem,
+    config: &BuildConfig,
+    mut commands: BuildCommands,
+    environment: ExecutionEnvironment,
+) -> Result<BuildPlan, String> {
+    use crate::CommandSpec;
+
+    let project = &config.project_dir;
+    commands.test = match system {
+        BuildSystem::Conan => Some(crate::bs::conan::native_test(project, &config.target_dir)?),
+        BuildSystem::Make => Some(CommandSpec::new("make").args(["test"])),
+        BuildSystem::Just => Some(CommandSpec::new("just").args(["test"])),
+        BuildSystem::Lake => Some(CommandSpec::new("lake").args(["test"])),
+        _ => commands.test,
+    };
+    if let Some(test) = &mut commands.test
+        && test.program == "ctest"
+    {
+        test.args.push("--no-tests=error".into());
+    }
+    Ok(BuildPlan {
+        runner: BltRunner::new(project, environment.wrap(commands)?),
+        system: Some(system),
+        target: None,
         environment,
     })
 }
