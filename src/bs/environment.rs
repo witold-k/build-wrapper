@@ -46,6 +46,16 @@ fn pixi_binary() -> Result<String, String> {
 }
 
 impl ExecutionEnvironment {
+    /// Remove only workspace-local Pixi prefixes whose recorded installation
+    /// path proves that they have been moved. The next normal Pixi invocation
+    /// recreates them. Resolution and command wrapping stay side-effect free.
+    pub fn recover_relocated_prefixes(&self) -> Result<Vec<PathBuf>, String> {
+        match self {
+            Self::Native => Ok(Vec::new()),
+            Self::Pixi { manifest, .. } => super::pixi_relocation::recover(manifest),
+        }
+    }
+
     /// Select the closest Pixi manifest in the project or its ancestors.
     /// A plain Python pyproject.toml does not opt into Pixi.
     pub fn resolve(

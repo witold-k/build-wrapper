@@ -928,6 +928,52 @@ exec "$@""#,
     assert_eq!(status(&run(), Stage::Build), StageStatus::UpToDate);
 }
 
+#[test]
+fn repaired_pixi_prefix_invalidates_an_existing_validation_receipt() {
+    let f = Fixture::new();
+    f.file("Makefile", "all:\n");
+    f.file("pixi.toml", "[workspace]\nname='fixture'\n");
+    f.file("pixi.lock", "locked");
+    let prefix = f.project.join(".pixi/envs/default");
+    let current_meta = prefix.join("conda-meta");
+    f.file(".pixi/envs/default/conda-meta/pixi_env_prefix", current_meta.to_str().unwrap());
+    f.file(".pixi/envs/default/conda-meta/tool.json", "identical inventory");
+    f.tool("make", r#"echo make >> "$CALLS"; mkdir -p build; echo artifact > build/artifact"#);
+    f.tool(
+        "pixi",
+        r#"
+test "$1" = run; shift
+test "$1" = --manifest-path; shift 2
+test "$1" = --executable; shift
+test "$1" = --; shift
+export CONDA_PREFIX="$TEST_PIXI_PREFIX"
+marker="$CONDA_PREFIX/conda-meta/pixi_env_prefix"
+if [ ! -f "$marker" ]; then
+    mkdir -p "$CONDA_PREFIX/conda-meta"
+    printf '%s' "$CONDA_PREFIX/conda-meta" > "$marker"
+    printf 'identical inventory' > "$CONDA_PREFIX/conda-meta/tool.json"
+fi
+test "$(cat "$marker")" = "$CONDA_PREFIX/conda-meta"
+exec "$@""#,
+    );
+    let run = || report(f.command()
+        .env("PIXI_BIN", f.root.join("bin/pixi"))
+        .env("TEST_PIXI_PREFIX", &prefix)
+        .args(["--environment", "pixi"])
+        .output().unwrap(), true);
+    assert_executed(run());
+    assert_eq!(status(&run(), Stage::Build), StageStatus::UpToDate);
+    assert!(f.receipt().is_file());
+
+    fs::write(current_meta.join("pixi_env_prefix"),
+        f.root.join("old/.pixi/envs/default/conda-meta").to_str().unwrap()).unwrap();
+    fs::write(prefix.join("stale"), "old package").unwrap();
+    assert_executed(run());
+    assert!(!prefix.join("stale").exists());
+    assert_eq!(fs::read_to_string(current_meta.join("pixi_env_prefix")).unwrap(), current_meta.to_str().unwrap());
+    assert_eq!(status(&run(), Stage::Build), StageStatus::UpToDate);
+}
+
 
 #[test]
 fn conan_bootstrap_and_identical_config_rewrites_allow_second_run_cache_hit() {

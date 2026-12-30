@@ -244,6 +244,32 @@ mod unix {
     }
 
     #[test]
+    fn native_opt_out_preserves_stale_prefix_and_explicit_manifest_repairs_it() {
+        let (project, bin, component) = setup();
+        let prefix = project.0.join(".pixi/envs/dev");
+        fs::create_dir_all(prefix.join("conda-meta")).unwrap();
+        fs::write(
+            prefix.join("conda-meta/pixi_env_prefix"),
+            project.0.join("old/.pixi/envs/dev/conda-meta").to_str().unwrap(),
+        ).unwrap();
+        fs::write(prefix.join("stale"), "old package").unwrap();
+        let native = invoke(&component, &bin, &["--environment", "native", "--json"]);
+        assert!(native.status.success(), "{native:?}");
+        assert!(prefix.join("stale").exists());
+        let manifest = project.0.join("pixi.toml");
+        let output = invoke(
+            &component,
+            &bin,
+            &["--pixi-manifest", manifest.to_str().unwrap(), "--pixi-env", "dev", "--json"],
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert!(!prefix.exists());
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(report["debug"].as_str().unwrap().contains("Removed relocated environment"));
+        assert_eq!(report["stages"][0]["command"]["args"][2], manifest.to_str().unwrap());
+    }
+
+    #[test]
     fn missing_pixi_reports_command_and_directory_and_stops() {
         let (_project, bin, component) = setup();
         fs::remove_file(bin.join("pixi")).unwrap();
@@ -318,6 +344,66 @@ mod unix {
             report["stages"][0]["command"]["program"],
             default.to_str().unwrap()
         );
+    }
+
+    #[test]
+    fn real_pixi_recovers_a_moved_workspace_noninteractively() {
+        let pixi = configured_pixi();
+        if !Command::new(&pixi)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            eprintln!("SKIP real Pixi: pixi not installed");
+            return;
+        }
+        let project = Project::new();
+        let old = project.0.join("old workspace");
+        let new = project.0.join("new workspace");
+        let meta = old.join(".pixi/envs/default/conda-meta");
+        fs::create_dir_all(&meta).unwrap();
+        let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => "linux-64",
+            ("linux", "aarch64") => "linux-aarch64",
+            ("macos", "x86_64") => "osx-64",
+            ("macos", "aarch64") => "osx-arm64",
+            _ => return,
+        };
+        fs::write(old.join("pixi.toml"), format!(
+            "[workspace]\nname = 'moved-test'\nchannels = []\nplatforms = ['{platform}']\n"
+        )).unwrap();
+        // Empty workspaces require no downloads and do not write this file
+        // themselves. Reproduce the actual Pixi installed-prefix metadata.
+        fs::write(meta.join("pixi_env_prefix"), meta.to_str().unwrap()).unwrap();
+        fs::write(meta.join("stale-package"), "old installation").unwrap();
+        fs::write(old.join("commands.json"), r#"{"build":{"program":"printf","args":["recovered\n"]}}"#).unwrap();
+        fs::rename(&old, &new).unwrap();
+
+        let direct = Command::new(&pixi)
+            .current_dir(&new)
+            .arg("run")
+            .arg("--manifest-path")
+            .arg(new.join("pixi.toml"))
+            .args(["--executable", "--", "printf", "recovered\n"])
+            .output()
+            .unwrap();
+        assert!(!direct.status.success(), "{direct:?}");
+        assert!(
+            String::from_utf8_lossy(&direct.stderr).contains("environment directory has moved"),
+            "{direct:?}"
+        );
+
+        let output = Command::new(env!("CARGO_BIN_EXE_build-wrapper"))
+            .current_dir(&new)
+            .env("PIXI_BIN", &pixi)
+            .args(["--commands", "commands.json", "--json"])
+            .output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["stages"][1]["stdout"], "recovered\n");
+        assert!(report["debug"].as_str().unwrap().contains("Removed relocated environment"));
+        assert!(!new.join(".pixi/envs/default/conda-meta/stale-package").exists());
+        assert!(new.join("pixi.toml").is_file());
     }
 
     #[test]

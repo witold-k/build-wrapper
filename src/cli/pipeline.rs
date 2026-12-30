@@ -40,7 +40,7 @@ pub(super) fn execute(plan: &BuildPlan, options: &Options) -> Result<RunReport, 
             target,
             &plan.environment,
             mode,
-            options.force,
+            options.force || plan.force_after_relocation,
             options.debug,
         )
     } else {

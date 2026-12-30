@@ -830,3 +830,277 @@ class Fixture(ConanFile):
         .unwrap();
     assert!(output.status.success(), "{output:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn moved_pixi_prefixes_are_recovered_before_conan_profile_check() {
+    let f = Fixture::new();
+    f.tools();
+    fs::remove_file(f.0.join("conanfile.txt")).unwrap();
+    fs::write(f.0.join("conanfile.py"), "# unchanged recipe").unwrap();
+    fs::write(f.0.join("pixi.toml"), "[workspace]\nname = 'fixture'\n[environments]\ndev = []\nhealthy = []\n").unwrap();
+    fs::write(f.0.join("pixi.lock"), "unchanged lock").unwrap();
+
+    // Pixi checks all declared environments even when default is selected.
+    for name in ["default", "dev", "healthy"] {
+        let current = f.0.join(".pixi/envs").join(name);
+        fs::create_dir_all(current.join("conda-meta")).unwrap();
+        let recorded = if name == "healthy" {
+            current.join("conda-meta")
+        } else {
+            f.0.join("former location/.pixi/envs").join(name).join("conda-meta")
+        };
+        fs::write(current.join("conda-meta/pixi_env_prefix"), recorded.to_str().unwrap()).unwrap();
+        fs::write(current.join("original-file"), "installed package").unwrap();
+    }
+
+    f.write_executable(
+        "pixi",
+        r#"test "$1" = run || exit 98
+test "$2" = --manifest-path || exit 97
+root=${3%/*}
+test "$4" = --executable || exit 96
+for p in "$root/.pixi/envs/default" "$root/.pixi/envs/dev" "$root/.pixi/envs/healthy"; do
+    marker="$p/conda-meta/pixi_env_prefix"
+    if [ -f "$marker" ] && [ "$(cat "$marker")" != "$p/conda-meta" ]; then
+        echo 'Error: the environment directory has moved' >&2
+        exit 1
+    fi
+done
+prefix="$root/.pixi/envs/default"
+if [ ! -f "$prefix/conda-meta/pixi_env_prefix" ]; then
+    mkdir -p "$prefix/conda-meta"
+    printf '%s' "$prefix/conda-meta" > "$prefix/conda-meta/pixi_env_prefix"
+    printf 'recreated\n' >> "$root/pixi-recovery-calls"
+fi
+shift 4
+test "$1" = -- || exit 95
+shift
+export TEST_PIXI=activated
+exec "$@""#,
+    );
+    f.write_executable(
+        "conan",
+        r#"test "$TEST_PIXI" = activated || exit 91
+case "$1" in
+profile)
+    test "$2" = list || exit 89
+    printf '{"profiles":["default"]}'
+    printf 'profile-check\n' >> actual-conan-calls ;;
+export) exit 0 ;;
+install) exit 0 ;;
+build)
+    mkdir -p build/meson/meson-info
+    printf '[]' > build/meson/meson-info/intro-tests.json
+    printf 'build\n' >> actual-conan-calls ;;
+*) exit 88 ;;
+esac"#,
+    );
+
+    let result = f.run(&[]);
+    assert!(result.status.success(), "{result:?}");
+    let json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let report: RunReport = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(report.stages[0].stage, Stage::ProfileCheck);
+    assert_eq!(report.stages[0].status, StageStatus::Succeeded);
+    assert!(report.succeeded());
+    assert!(json["debug"].as_str().unwrap().contains("Pixi: Removed relocated environment"));
+    assert_eq!(fs::read_to_string(f.0.join("pixi-recovery-calls")).unwrap(), "recreated\n");
+    assert_eq!(fs::read_to_string(f.0.join("actual-conan-calls")).unwrap(), "profile-check\nbuild\n");
+    assert!(!f.0.join(".pixi/envs/default/original-file").exists());
+    assert!(!f.0.join(".pixi/envs/dev").exists());
+    assert!(f.0.join(".pixi/envs/healthy/original-file").is_file());
+    assert_eq!(fs::read_to_string(f.0.join("pixi.lock")).unwrap(), "unchanged lock");
+    assert_eq!(fs::read_to_string(f.0.join("conanfile.py")).unwrap(), "# unchanged recipe");
+
+    let result = f.run(&[]);
+    assert!(result.status.success(), "{result:?}");
+    let json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(!json["debug"].as_str().unwrap_or("").contains("Removed relocated environment"));
+    assert_eq!(fs::read_to_string(f.0.join("pixi-recovery-calls")).unwrap(), "recreated\n");
+}
+
+/// Reproduce the actual shmemqueue failure, including Meson's saved absolute
+/// Conan native-file path. No dependency downloads or fake Meson commands.
+#[cfg(unix)]
+#[test]
+fn actual_conan_meson_release_build_recovers_after_project_move() {
+    for tool in ["conan", "meson", "ninja", "cc"] {
+        if !Command::new(tool)
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            assert!(
+                std::env::var_os("BUILD_WRAPPER_E2E_REQUIRED").is_none(),
+                "required Conan/Meson relocation test tool unavailable: {tool}"
+            );
+            eprintln!("skipping: {tool} unavailable");
+            return;
+        }
+    }
+
+    let f = Fixture::new();
+    let old = f.0.join("old workspace");
+    let new = f.0.join("new workspace");
+    let home = f.0.join("conan-home");
+    fs::create_dir_all(old.join("cpp")).unwrap();
+    fs::write(
+        old.join("conanfile.py"),
+        r#"import shlex
+from pathlib import Path
+from conan import ConanFile
+from conan.tools.meson import Meson, MesonToolchain
+
+class Fixture(ConanFile):
+    name = "wrapper_moved_fixture"
+    version = "1.0"
+    settings = "os", "arch", "compiler", "build_type"
+    package_type = "application"
+    exports_sources = "meson.build", "cpp/*"
+
+    def layout(self):
+        self.folders.source = "cpp"
+        self.folders.build = "meson/cpp"
+        self.folders.generators = "generators"
+
+    def generate(self):
+        MesonToolchain(self).generate()
+
+    def build(self):
+        meson = Meson(self)
+        build = Path(self.build_folder)
+        source = Path(self.source_folder)
+        native = Path(self.generators_folder) / "conan_meson_native.ini"
+        if (build / "meson-private/coredata.dat").is_file():
+            self.run(shlex.join(["meson", "setup", "--reconfigure",
+                                "--native-file", str(native), str(build), str(source),
+                                "--prefix=/", "-Dbuildtype=release"]))
+        else:
+            meson.configure()
+        meson.build()
+        root = build.parent
+        args = ["meson", "setup", str(root), str(source.parent)]
+        if (root / "meson-private/coredata.dat").is_file():
+            args.append("--reconfigure")
+        self.run(shlex.join(args))
+
+    def package(self):
+        Meson(self).install(cli_args=["--no-rebuild"])
+"#,
+    )
+    .unwrap();
+    fs::write(
+        old.join("cpp/meson.build"),
+        "project('moved-c', 'c')\nexecutable('probe', 'main.c', install: true)\n",
+    )
+    .unwrap();
+    fs::write(old.join("cpp/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(
+        old.join("meson.build"),
+        "project('moved-tests')\nprobe = find_program(meson.current_build_dir() / 'cpp/probe')\ntest('probe', probe)\n",
+    )
+    .unwrap();
+
+    let run = |project: &std::path::Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_build-wrapper"))
+            .current_dir(project)
+            .env("CONAN_HOME", &home)
+            .args(["--environment", "native", "--install", "--json"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let first = run(&old, &[]);
+    assert!(first.status.success(), "{first:?}");
+    let target = "build/install-release";
+    let stale = "build/install-release/meson/cpp";
+    assert!(old.join(stale).join("probe").is_file());
+    assert!(
+        old.join(target)
+            .join("generators/conan_meson_native.ini")
+            .is_file()
+    );
+    fs::write(old.join(stale).join("old-build-sentinel"), "old output").unwrap();
+    // The non-release output profile is outside the selected target.
+    fs::create_dir_all(old.join("build/meson")).unwrap();
+    fs::write(old.join("build/meson/preserve"), "other profile").unwrap();
+
+    fs::rename(&old, &new).unwrap();
+    // A direct reconfigure fails exactly as in the original report.
+    // The repaired Pixi prefix is intentionally not needed to detect Meson.
+    let direct = Command::new("conan")
+        .current_dir(&new)
+        .env("CONAN_HOME", &home)
+        .args([
+            "build",
+            ".",
+            "--output-folder",
+            target,
+            "--build=missing",
+            "-s:h",
+            "build_type=Release",
+        ])
+        .output()
+        .unwrap();
+    assert!(!direct.status.success(), "{direct:?}");
+    let diagnostic = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&direct.stdout),
+        String::from_utf8_lossy(&direct.stderr)
+    );
+    assert!(
+        diagnostic.contains("conan_meson_native.ini") && diagnostic.contains(old.to_str().unwrap()),
+        "{diagnostic}"
+    );
+
+    let repaired = run(&new, &[]);
+    assert!(repaired.status.success(), "{repaired:?}");
+    let json: serde_json::Value = serde_json::from_slice(&repaired.stdout).unwrap();
+    let report: RunReport = serde_json::from_value(json.clone()).unwrap();
+    assert!(report.succeeded());
+    for stage in [Stage::Build, Stage::Test, Stage::Install] {
+        assert_eq!(
+            report
+                .stages
+                .iter()
+                .find(|r| r.stage == stage)
+                .unwrap()
+                .status,
+            StageStatus::Succeeded
+        );
+    }
+    assert!(
+        json["debug"]
+            .as_str()
+            .unwrap()
+            .contains("Meson: Removed relocated build directory")
+    );
+    assert!(!new.join(stale).join("old-build-sentinel").exists());
+    assert!(new.join(stale).join("probe").is_file());
+    assert_eq!(
+        fs::read_to_string(new.join("build/meson/preserve")).unwrap(),
+        "other profile"
+    );
+    let info: serde_json::Value = serde_json::from_slice(
+        &fs::read(new.join(stale).join("meson-info/meson-info.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        info["directories"]["build"],
+        new.join(stale).to_str().unwrap()
+    );
+
+    // Force a real reconfigure, not just a cache hit, on the now healthy tree.
+    fs::write(new.join(stale).join("healthy-sentinel"), "preserve").unwrap();
+    let next = run(&new, &["--force"]);
+    assert!(next.status.success(), "{next:?}");
+    let json: serde_json::Value = serde_json::from_slice(&next.stdout).unwrap();
+    assert!(
+        !json["debug"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Removed relocated build directory")
+    );
+    assert!(new.join(stale).join("healthy-sentinel").is_file());
+}

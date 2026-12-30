@@ -19,6 +19,8 @@ mod lake;
 mod make;
 mod maven;
 mod meson;
+pub(crate) mod meson_relocation;
+mod pixi_relocation;
 
 pub(crate) mod install;
 pub(crate) mod project;

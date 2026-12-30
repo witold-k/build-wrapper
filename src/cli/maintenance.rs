@@ -3,7 +3,7 @@
 
 use super::args::Options;
 use super::cache_control::{invalidate_cache, invalidate_selected_cache};
-use super::plan::resolve_environment;
+use super::plan::{recover_environment, resolve_environment};
 use super::progress;
 use super::report::{finish, print_stage_result};
 use crate::bs::project::select_target;
@@ -177,6 +177,7 @@ pub(super) fn clean_project(options: &Options) -> Result<bool, String> {
             pixi_env.as_deref(),
             pixi_manifest.as_deref(),
         )?;
+        recover_environment(project, &environment)?;
         let target = select_target(project, system, target, isolated, &environment)?;
         if !json {
             progress::emit(format_args!(

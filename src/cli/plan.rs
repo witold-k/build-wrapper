@@ -3,6 +3,7 @@
 
 use super::args::Options;
 use super::cache_control::{invalidate_cache, invalidate_selected_cache};
+use super::progress;
 use super::report::print_build_system;
 use crate::bs::conan::{conan_bootstrap, conan_meson_prepare};
 use crate::bs::install::release_install;
@@ -20,6 +21,7 @@ pub(super) struct BuildPlan {
     pub(super) system: Option<BuildSystem>,
     pub(super) target: Option<PathBuf>,
     pub(super) environment: ExecutionEnvironment,
+    pub(super) force_after_relocation: bool,
 }
 
 pub(super) fn prepare_build(options: &Options) -> Result<BuildPlan, String> {
@@ -40,6 +42,9 @@ pub(super) fn prepare_build(options: &Options) -> Result<BuildPlan, String> {
         pixi_env.as_deref(),
         pixi_manifest.as_deref(),
     )?;
+    // Must run before target selection (Cargo metadata), cache probes or
+    // Conan ProfileCheck, all of which may invoke Pixi.
+    let mut relocated = recover_environment(project, &environment)?;
     if configure_only || (command_file.is_some() && !options.test_only) {
         invalidate_cache(project);
     }
@@ -90,7 +95,13 @@ pub(super) fn prepare_build(options: &Options) -> Result<BuildPlan, String> {
         if release_target {
             target = target.join("install-release");
         }
-        if configure_only {
+        if !options.test_only
+            && (!configure_only || system == BuildSystem::Meson)
+            && (system != BuildSystem::Meson || setup_mode != SetupMode::Never)
+        {
+            relocated |= recover_meson_build(project, system, &target)?;
+        }
+        if configure_only || relocated {
             invalidate_selected_cache(project, system, &target);
         }
         cache_target = Some(target.clone());
@@ -164,6 +175,7 @@ pub(super) fn prepare_build(options: &Options) -> Result<BuildPlan, String> {
         system: detected_system,
         target: cache_target,
         environment,
+        force_after_relocation: relocated,
     })
 }
 
@@ -178,10 +190,19 @@ pub(super) fn prepare_recursive(
         options.pixi_env.as_deref(),
         options.pixi_manifest.as_deref(),
     )?;
+    let mut relocated = recover_environment(project, &environment)?;
     if !options.json() {
         print_build_system(Some(system), &environment);
     }
     let target = select_target(project, system, None, options.isolated, &environment)?;
+    if !options.test_only
+        && (system != BuildSystem::Meson || options.setup_mode != SetupMode::Never)
+    {
+        relocated |= recover_meson_build(project, system, &target)?;
+    }
+    if relocated {
+        invalidate_selected_cache(project, system, &target);
+    }
     let mut commands = system.commands(project, &target);
     if options.test_only {
         return test_plan(system, &BuildConfig::new(project, target), commands, environment);
@@ -217,6 +238,7 @@ pub(super) fn prepare_recursive(
         system: Some(system),
         target: Some(target),
         environment,
+        force_after_relocation: relocated,
     })
 }
 
@@ -247,6 +269,7 @@ fn test_plan(
         system: Some(system),
         target: None,
         environment,
+        force_after_relocation: false,
     })
 }
 
@@ -277,4 +300,35 @@ pub(super) fn resolve_environment(
         });
     }
     ExecutionEnvironment::resolve(project, mode, name)
+}
+
+/// Recover a moved local Pixi environment before any wrapped probes run, and
+/// never reuse a validation receipt for the build that triggered recovery.
+pub(super) fn recover_environment(
+    project: &Path,
+    environment: &ExecutionEnvironment,
+) -> Result<bool, String> {
+    let removed = environment.recover_relocated_prefixes()?;
+    if removed.is_empty() {
+        return Ok(false);
+    }
+    for path in removed {
+        progress::emit(format_args!(
+            "Pixi: Removed relocated environment {}; recreating on next Pixi run",
+            path.display()
+        ));
+    }
+    invalidate_cache(project);
+    Ok(true)
+}
+
+fn recover_meson_build(project: &Path, system: BuildSystem, target: &Path) -> Result<bool, String> {
+    let removed = crate::bs::meson_relocation::recover(project, system, target)?;
+    for path in &removed {
+        progress::emit(format_args!(
+            "Meson: Removed relocated build directory {}; recreating on next setup",
+            path.display()
+        ));
+    }
+    Ok(!removed.is_empty())
 }

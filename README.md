@@ -675,10 +675,43 @@ executable or failed Pixi invocation fails the stage instead of falling back
 to the native environment. The `--environment native` option explicitly
 opts out of wrapping and uses the caller's current environment.
 
+When a workspace has been moved, Pixi's saved installation prefixes are no
+longer valid. Before any Pixi-wrapped metadata probe (including Conan's
+`ProfileCheck` and Cargo metadata), the CLI checks
+`.pixi/envs/*/conda-meta/pixi_env_prefix` for positively identified relocated
+local environments. Only the moved generated directories are removed; the
+next normal `pixi run` recreates them from the manifest and lockfile. Healthy
+environments, symlinks/detached paths, the manifest, lockfile and source files
+are not removed. Pixi checks all installed declared environments, so all
+verified stale local prefixes are repaired, not just the selected name.
+An affected build's validation receipt is invalidated. No extra Pixi command
+is run for an unchanged workspace, and other Pixi or build failures are not
+retried automatically. Use `--environment native` to skip this recovery.
+Do not move a workspace or install its Pixi environments concurrently with
+this recovery.
+
 This applies to custom command profiles, configure-only mode, and recursive
 builds as well. The Rust API exposes `ExecutionEnvironment::resolve` and
-`ExecutionEnvironment::wrap` for callers that want the same behavior; existing
-direct use of `BltRunner` stays unchanged.
+`ExecutionEnvironment::wrap` for callers that want the same wrapping behavior.
+Library callers can explicitly call
+`ExecutionEnvironment::recover_relocated_prefixes` before their first probe;
+existing direct use of `BltRunner` stays unchanged.
+
+Moved Meson configurations are repaired independently of Pixi. Before
+normal builds or Meson configuration, the CLI checks the selected local
+output tree's `meson-info/meson-info.json` and `meson-private/coredata.dat`.
+For Conan it also checks the conventional nested `meson/` hierarchy (up to four levels deep),
+including `build/install-release/meson` when installing a release. If both
+recorded source and build paths identify the same project layout at another
+root, the stale generated directory is removed and recreated by the normal
+build. This prevents a Conan recipe's `meson setup --reconfigure` from
+loading an old absolute native-file path. The affected validation receipt is
+invalidated. A stale parent build directory is regenerated together with
+its nested outputs. Healthy independent configurations, other output
+profiles, source and Git-tracked directories, and symlinked/external targets
+are not automatically removed. Test-only runs and native Meson builds with
+`--no-setup` do not perform this cleanup. No general retry or cleanup of unrelated build
+failures is attempted.
 
 ## Conan 2 projects
 

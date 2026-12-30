@@ -113,3 +113,52 @@ fn meson_test_stage_requires_registered_tests() {
     assert_pass(&with_tests);
     assert_eq!(with_tests.stages[3].status, StageStatus::Succeeded);
 }
+
+#[test]
+fn cli_recovers_a_moved_native_meson_build() {
+    if !toolchain("Meson/C++", &["meson", "ninja", "c++"]) {
+        return;
+    }
+    use std::{fs, process::Command};
+
+    let mut project = Project::new("meson");
+    let run = |project: &std::path::Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_build-wrapper"))
+            .current_dir(project)
+            .args(["--system", "meson", "--environment", "native", "--json"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let first = run(&project.0, &[]);
+    assert!(first.status.success(), "{first:?}");
+    fs::write(project.0.join("build/stale-sentinel"), "old output").unwrap();
+    let moved = project.0.with_extension("moved");
+    fs::rename(&project.0, &moved).unwrap();
+    project.0 = moved;
+
+    // --no-setup must not delete an existing build that it cannot recreate.
+    let skipped = run(&project.0, &["--no-setup"]);
+    assert!(
+        project.0.join("build/stale-sentinel").exists(),
+        "{skipped:?}"
+    );
+
+    let recovered = run(&project.0, &[]);
+    assert!(recovered.status.success(), "{recovered:?}");
+    let json: serde_json::Value = serde_json::from_slice(&recovered.stdout).unwrap();
+    let report: build_wrapper::RunReport = serde_json::from_value(json.clone()).unwrap();
+    assert_pass(&report);
+    assert_eq!(report.stages[0].status, StageStatus::Succeeded);
+    assert!(
+        json["debug"]
+            .as_str()
+            .unwrap()
+            .contains("Meson: Removed relocated build directory")
+    );
+    assert!(!project.0.join("build/stale-sentinel").exists());
+    fs::write(project.0.join("build/healthy-sentinel"), "preserve").unwrap();
+    let next = run(&project.0, &[]);
+    assert!(next.status.success(), "{next:?}");
+    assert!(project.0.join("build/healthy-sentinel").is_file());
+}
