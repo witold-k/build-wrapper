@@ -6,10 +6,10 @@ A deterministic **configure → build → lint → test** framework for Rust pro
 
 ## Features
 
-- Detects **BitBake, Cargo, Conan 2, CMake, Meson, Maven, Just, Make and Lean 4 (Lake)** projects.
+- Detects **Autotools, BitBake, Cargo, Conan 2, CMake, Meson, Maven, Just, Make and Lean 4 (Lake)** projects.
 - Runs optional setup/configuration, required build, optional lint and optional tests.
 - Reuses successful built-in CLI validation and installation when fingerprints match; supports `--force`, `--clean`, `--mrproper`, and `--latest`.
-- Supports release validation followed by installation for Cargo, CMake, Meson and Conan.
+- Supports release validation followed by installation for Cargo, CMake, Meson and Conan, plus staged native installation for Autotools and Make.
 - Automatically runs commands inside a Pixi workspace when detected, independently of the build system.
 - Stops at the first failed stage; records skipped and unexecuted stages.
 - Optionally updates Git, Subversion, Mercurial, Bazaar or Pijul working copies before building.
@@ -345,7 +345,9 @@ compilation remains enabled; `--force` is not a full clean rebuild.
 | Meson | Selected build directory | Installed files from `meson-logs/install-log.txt` |
 | Conan | Selected output folder and local package inventory | Local Conan package store |
 | Maven | Conventional/selected output directory and local repository inventory | Not supported |
-| Make / Just | Conventional/selected output directory | Not supported |
+| Autotools | Configured build directory | Files under `<target>/stage` |
+| Make | Conventional/selected output directory and newly produced Git-ignored outputs recorded by a successful run | Files under `<target>/stage` |
+| Just | Conventional/selected output directory | Not supported |
 | Lake | `.lake/build` | Not supported |
 | BitBake | Initialized build's `TMPDIR` (default `tmp`) and literal layer paths | Not supported |
 
@@ -385,11 +387,12 @@ require that directory. Native clean runs in the same execution environment as a
 | CMake | `cmake --build <target> --target clean` if configured |
 | Meson | `meson compile -C <target> --clean` if configured |
 | Conan | Remove the output folder (including release outputs below it); clean configured nested Meson build first, if present; never purge the Conan cache |
+| Autotools | `make clean` in the configured directory if a literal clean target exists, then remove the build directory |
 | Make / Just | `make clean` / `just clean` (project must provide the target/recipe) |
 | Maven / Lake | `mvn clean` / `lake clean` |
 | BitBake | `bitbake -c clean <recipe>...` only; requires `--recipe` and preserves the initialized build directory and its configuration |
 
-Configured CMake, Meson and Conan-driven Meson builds are the exception:
+Configured Autotools, CMake, Meson and Conan-driven Meson builds are the exception:
 their native clean needs the existing configuration, so the wrapper runs it
 before deleting the directory. A native clean failure is reported even if
 the directory was already removed. If a configured clean fails, ordinary
@@ -398,8 +401,8 @@ protected directories, directories containing Git-tracked files, symlinked
 output paths and paths containing `..`. Native tools and project-defined
 clean recipes can execute project code and control their own output locations.
 
-`--target` is supported for Cargo, CMake, Meson and Conan; `-i` remains
-supported for Cargo, CMake and Meson. `--clean` supports `--json` (one
+`--target` is supported for Autotools, Cargo, CMake, Meson and Conan; `-i` remains
+supported for Autotools, Cargo, CMake and Meson. `--clean` supports `--json` (one
 `clean` stage), Pixi/native environment selection, and `--cb`. It cannot
 be combined with `--install`, `--configure`, `--recursive`, `--update`,
 `--latest`, `--mrproper` or custom command profiles.
@@ -473,7 +476,12 @@ another project that requires that library.
 Install commands use the same execution environment as the validation stages
 and the native installation destination (or local Conan cache). Installation is not attempted after
 a failure, and an installation failure is reported as a failed stage.
-`--install` is supported for Cargo, CMake, Meson and Conan Python recipes; it cannot be
+For Autotools and Make, the install stage runs `make install DESTDIR=<target>/stage`
+after successful native validation, using the settings supplied by the project
+and user rather than assuming a universal release configuration. The Makefile
+must honor `DESTDIR`; the wrapper checks that staged files exist before caching.
+
+`--install` is supported for Autotools, Cargo, CMake, Meson, Make and Conan Python recipes; it cannot be
 combined with `--configure`, `--recursive`, `--commands` or `--no-setup`.
 It can be combined with `--update` and `--cb`.
 
@@ -630,11 +638,46 @@ Pixi resolution run on the checked-out branch. JSON includes a `latest` stage be
 | Lean 4 (Lake) | `lakefile.lean` or `lakefile.toml` | — | `lake build` | — | — |
 | Maven | `pom.xml` | — | `mvn -DskipTests package` | — | `mvn test` |
 | Just | `Justfile` | — | `just build` | — | — |
-| Make | `Makefile` | — | `make` | — | — |
+| Autotools | `configure`, `configure.ac`, `configure.in` | `autoreconf -fi` when needed, then out-of-tree `sh configure` | `make` | — | `make check` if declared |
+| Make | `GNUmakefile`, `makefile`, `Makefile` | — | `make` | — | `make check` or `make test` if declared |
 
-When multiple project files exist, detection prefers **BitBake → Cargo → Lake → Conan Python recipe → Meson → Conan text recipe → CMake → Maven → Just → Make**. A `conanfile.txt` alongside `meson.build` is treated as a Meson build with an additional Conan dependency-preparation stage. Use `--system` to override this order.
+When multiple project files exist, detection prefers **BitBake → Cargo → Lake → Conan Python recipe → Meson → Conan text recipe → CMake → Maven → Autotools → Just → Make**. A `conanfile.txt` alongside `meson.build` is treated as a Meson build with an additional Conan dependency-preparation stage. Use `--system` to override this order.
 
-The default output directory is `build` for Conan, CMake, Meson and Make, and `target` for Just and Maven; Lean uses `.lake/build`. Cargo resolves its actual target directory using `cargo metadata --no-deps --format-version=1` and reads `target_directory` in Rust with serde_json. The query runs in the project directory and in the same execution environment as the build (including Pixi), honoring Cargo workspace roots, `CARGO_TARGET_DIR` and Cargo configuration. If metadata fails or is invalid the CLI reports the error instead of guessing a path. Explicit `--target DIR` and selected isolated directories take precedence and bypass the probe. Relative target overrides are resolved under the project directory. BitBake uses its initialized build directory instead.
+The default output directory is `build` for Autotools, Conan, CMake, Meson and Make, and `target` for Just and Maven; Lean uses `.lake/build`. Cargo resolves its actual target directory using `cargo metadata --no-deps --format-version=1` and reads `target_directory` in Rust with serde_json. The query runs in the project directory and in the same execution environment as the build (including Pixi), honoring Cargo workspace roots, `CARGO_TARGET_DIR` and Cargo configuration. If metadata fails or is invalid the CLI reports the error instead of guessing a path. Explicit `--target DIR` and selected isolated directories take precedence and bypass the probe. Relative target overrides are resolved under the project directory. BitBake uses its initialized build directory instead.
+
+## Native Autotools and Make
+
+```sh
+pb                              # detect configure.ac, configure or Makefile
+pb --install                    # build, test, stage installation
+pb --configure-arg --prefix=/usr # Autotools configure argument
+pb --system make --configure-arg CFLAGS=-O2 --install
+pb --test                       # run the available check/test target only
+```
+
+For Autotools, the CLI runs `autoreconf -fi` when configure is absent or
+needs regeneration and executes the configure script, build and check in a
+separate output directory. It supports `--target` and `--isolated`.
+A valid validation receipt skips configuration, compilation and testing
+entirely; changed inputs reconfigure on the next build. `--no-setup` keeps
+the existing configuration. Source-only VCS checkouts require the appropriate
+Autoconf/Automake/M4 tools and, when needed, Libtool. A custom configure script
+that requires an in-source build is not supported by this out-of-tree profile.
+
+Make runs in the project directory; its own rules control output paths.
+The target directory stores the cache and optional staged installation.
+Literal `check` or `test` rules are discovered without executing a Make
+probe. Included or dynamically defined rules can be invoked via explicit
+commands or `--test`.
+
+For in-source builds inside Git, files that were absent before the first
+successful build and explicitly Git-ignored afterward can be recorded as
+output evidence. Those outputs are fingerprinted on subsequent runs. Existing
+ignored configuration remains an input; tracked files are never classified
+as generated outputs. Make projects that create unignored files outside the
+selected build directory may still require an extra validation, or may not
+be cacheable if they continually change such files. Prefer conventional
+output directories and explicitly ignore generated build files.
 
 ## Meson lint and tests
 
@@ -879,6 +922,7 @@ The CLI defaults to `--setup auto`:
 - **CMake:** configure when `<build-dir>/CMakeCache.txt` does not exist.
 - **Meson:** configure when `<build-dir>/meson-private/coredata.dat` does not exist.
 - **Conan:** install dependencies on each run unless setup is disabled.
+- **Autotools:** bootstrap if needed and configure on a validation cache miss.
 - **Other systems:** no built-in setup command is defined.
 
 ```sh
@@ -886,7 +930,7 @@ build-wrapper --system cmake --setup auto
 build-wrapper --system meson --setup auto
 ```
 
-For an already configured build directory, the setup stage is skipped. Ordinary build-system regeneration is handled by CMake or Meson when their build commands run.
+For an already configured CMake or Meson build directory, the setup stage is skipped. Ordinary build-system regeneration is handled by CMake or Meson when their build commands run.
 
 ### Force or skip configuration
 
@@ -903,7 +947,7 @@ build-wrapper --system cmake --no-setup
 
 ### Configure arguments during a normal build
 
-Use repeated `--configure-arg` options to append arguments to the CMake or Meson setup command:
+Use repeated `--configure-arg` options to append arguments to the Autotools, CMake or Meson setup command, or to native Make commands:
 
 ```sh
 build-wrapper --system cmake --setup always \
@@ -987,9 +1031,9 @@ build-wrapper --cb-only [--mux-system SYSTEM] [--json] [--debug]
 | `--pixi-env NAME` | Select a named Pixi environment (requires a Pixi manifest) |
 | `--pixi-manifest FILE` | Use a specific Pixi manifest, including one outside the project tree |
 | `--target DIR` | Override the build/output directory |
-| `-i`, `--isolated` | Select a mirrored external build directory (Cargo, CMake, Meson) |
+| `-i`, `--isolated` | Select a mirrored external build directory (Autotools, Cargo, CMake, Meson) |
 | `-r [DIR]`, `--recursive [DIR]` | Discover and build projects sequentially |
-| `--install` | Validate a release build and install on success (Cargo, CMake, Meson, Conan) |
+| `--install` | Validate and install on success (Autotools, Cargo, CMake, Meson, Conan, Make) |
 | `--test` | Run only the test command, even after a cached success |
 | `--force` | Bypass the validation receipt and execute the full requested pipeline |
 | `--clean` | Remove the selected output directory and run native clean without building |
@@ -1230,6 +1274,7 @@ successful builds and diagnostics from deliberately broken source files.
 
 | Test | External tools |
 | --- | --- |
+| Autotools / Make | `make`, `cc`, `autoreconf`, `autoconf`, `automake`, `m4` |
 | C++ / CMake | `cmake`, `ninja`, `c++`, `ctest` |
 | C++ / Meson | `meson`, `ninja`, `c++` |
 | Java / Maven | `mvn`, `java`, `javac` |
@@ -1242,6 +1287,7 @@ Run all integration tests or select one build system:
 
 ```sh
 cargo test --tests -- --nocapture
+cargo test --test autotools_make_e2e -- --nocapture
 cargo test --test cmake_e2e -- --nocapture
 cargo test --test meson_e2e -- --nocapture
 cargo test --test maven_e2e -- --nocapture
@@ -1300,4 +1346,4 @@ Recursive mode discovers buildable directories (including the root) before execu
 
 Use `build-wrapper -i` or `build-wrapper --isolated` to select an external build directory. For a source project at `$HOME/A/B/C/myproject`, the target is `$HOME/.products/A/B/C/myproject`.
 
-An existing isolated directory is automatically selected on subsequent runs without the switch. An explicit `--target` overrides automatic selection; combining it or `--commands` with `--isolated` is an error. Cargo creates its target during build, while CMake and Meson create it during setup (including `--configure -i`). Sources outside HOME cannot explicitly request isolation. Recursive mode applies the same rules per project and skips .products directories. Cargo, CMake and Meson support isolation; other profiles reject explicit isolation because their outputs cannot reliably be redirected.
+An existing isolated directory is automatically selected on subsequent runs without the switch. An explicit `--target` overrides automatic selection; combining it or `--commands` with `--isolated` is an error. Cargo creates its target during build, while CMake and Meson create it during setup (including `--configure -i`). Sources outside HOME cannot explicitly request isolation. Recursive mode applies the same rules per project and skips .products directories. Autotools, Cargo, CMake and Meson support isolation; other profiles reject explicit isolation because their outputs cannot reliably be redirected.

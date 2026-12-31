@@ -359,6 +359,7 @@ fn tool_fingerprint(
         ],
         BuildSystem::Maven => &["mvn", "java", "javac"],
         BuildSystem::Make => &["make", "cc", "c++", "ld"],
+        BuildSystem::Autotools => &["sh", "make", "autoreconf", "autoconf", "automake", "aclocal", "libtoolize", "m4", "cc", "c++", "ld", "pkg-config"],
         BuildSystem::Just => &["just", "make", "cc", "c++", "rustc", "cargo", "python3"],
         BuildSystem::Lake => &["lake", "lean", "cc", "ld"],
         BuildSystem::Bitbake => &["bitbake", "bitbake-layers", "python3"],
@@ -934,6 +935,14 @@ fn installation(
                 return Err("no installed files to validate".into());
             }
         }
+        BuildSystem::Autotools | BuildSystem::Make => {
+            // Native Make-style installations default to a build-local
+            // DESTDIR. Validate the actual staged files, not a success stamp.
+            let stage = target.join("stage");
+            if optional_tree(&mut hash, &stage, true)? == 0 {
+                return Err("no staged Make installation files to validate".into());
+            }
+        }
         _ => return Err("no supported installation profile".into()),
     }
     Ok((hash.finish(), self_binary))
@@ -952,6 +961,10 @@ struct Receipt {
     #[serde(default)]
     wrapper: String,
     snapshot: Snapshot,
+    // Files newly produced by a successful in-source Make build, and
+    // explicitly ignored by Git. They are validated as output evidence.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    make_outputs: BTreeSet<PathBuf>,
     stages: Vec<(Stage, StageStatus)>,
 }
 
@@ -1001,6 +1014,8 @@ pub struct ValidationCache<'a> {
     state: PathBuf,
     samples: RefCell<SampleCache>,
     input_details: RefCell<Option<InputDetails>>,
+    make_ignored_before: BTreeSet<PathBuf>,
+    make_outputs: RefCell<BTreeSet<PathBuf>>,
     diagnostics: bool,
     _lock: File,
 }
@@ -1237,6 +1252,41 @@ fn normalize_output(path: &Path) -> Fallible<PathBuf> {
     Err("cannot locate output directory ancestor".into())
 }
 
+/// Git-ignored, untracked files are only *candidates* for Make outputs.
+/// Pre-existing ignored files remain inputs unless a prior successful run
+/// recorded their creation. This must not hide an ignored local configuration.
+fn make_ignored_files(project: &Path, target: &Path) -> Fallible<BTreeSet<PathBuf>> {
+    if !project.ancestors().any(|dir| dir.join(".git").exists()) {
+        return Ok(BTreeSet::new());
+    }
+    let output = process::execute(
+        &CommandSpec::new("git").args([
+            "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ".",
+        ]),
+        project,
+    )?;
+    if !output.status.success() {
+        return Err("cannot inventory ignored Make files".into());
+    }
+    let mut files = BTreeSet::new();
+    for entry in output.stdout.split(|byte| *byte == 0).filter(|entry| !entry.is_empty()) {
+        let path = PathBuf::from(std::str::from_utf8(entry)?);
+        if path.components().any(|part| {
+            !matches!(part, std::path::Component::Normal(name)
+                if !matches!(name.to_str(), Some(".git" | ".pixi" | CACHE_DIR)))
+        }) {
+            continue;
+        }
+        let absolute = project.join(&path);
+        if !absolute.starts_with(target)
+            && fs::symlink_metadata(&absolute).is_ok_and(|meta| !meta.is_dir())
+        {
+            files.insert(path);
+        }
+    }
+    Ok(files)
+}
+
 impl<'a> ValidationCache<'a> {
     pub fn new(
         runner: &'a BltRunner,
@@ -1252,6 +1302,22 @@ impl<'a> ValidationCache<'a> {
         let target = normalize_output(&target)?;
         remove_legacy_cache(&runner.project_dir)?;
         let (state, lock) = open_cache(&runner.project_dir, &target)?;
+        let make_ignored_before = if system == BuildSystem::Make {
+            make_ignored_files(&runner.project_dir, &target)?
+        } else {
+            BTreeSet::new()
+        };
+        let make_outputs = if system == BuildSystem::Make
+            && fs::symlink_metadata(&state).is_ok_and(|meta| meta.is_file())
+        {
+            fs::read(&state).ok()
+                .and_then(|bytes| serde_json::from_slice::<Receipt>(&bytes).ok())
+                .filter(|receipt| receipt.schema == SCHEMA)
+                .map(|receipt| receipt.make_outputs.intersection(&make_ignored_before).cloned().collect())
+                .unwrap_or_default()
+        } else {
+            BTreeSet::new()
+        };
         Ok(Self {
             runner,
             system,
@@ -1259,6 +1325,8 @@ impl<'a> ValidationCache<'a> {
             environment,
             samples: RefCell::new(load_samples(&state)),
             input_details: RefCell::new(None),
+            make_ignored_before,
+            make_outputs: RefCell::new(make_outputs),
             diagnostics: false,
             state,
             _lock: lock,
@@ -1381,12 +1449,13 @@ impl<'a> ValidationCache<'a> {
             .flatten()
             .chain(self.runner.recipe_exports.iter())
         {
-            if let Some(path) = program_path(&command.program, project, &values) {
+            let cwd = command.cwd.as_ref().map(|path| project.join(path)).unwrap_or_else(|| project.to_path_buf());
+            if let Some(path) = program_path(&command.program, &cwd, &values) {
                 hash.file(&path, true)?;
             }
             for arg in &command.args {
                 let value = arg.split_once('=').map_or(arg.as_str(), |(_, value)| value);
-                let path = project.join(value);
+                let path = cwd.join(value);
                 if path.is_file() && !path.starts_with(&self.target) {
                     hash.file(&path, true)?;
                 }
@@ -1536,6 +1605,7 @@ impl<'a> ValidationCache<'a> {
             hash.optional(&home.join("toolchains.xml"), true)?;
         }
         let mut excluded = self.outputs();
+        excluded.extend(self.make_outputs.borrow().iter().map(|path| project.join(path)));
         if self.system == BuildSystem::Conan {
             // The default release build is nested inside the normal build
             // directory. Neither that sibling build nor Conan's standard
@@ -1686,6 +1756,9 @@ impl<'a> ValidationCache<'a> {
             } else {
                 optional_tree(&mut output, &path, false)?
             };
+        }
+        for path in self.make_outputs.borrow().iter() {
+            count += tree(&mut output, &self.runner.project_dir.join(path), &[], true)?;
         }
         if count == 0 {
             return Err("no output evidence".into());
@@ -1905,6 +1978,12 @@ impl<'a> ValidationCache<'a> {
             return Ok(());
         }
         let previous = self.input_details.borrow_mut().take();
+        if self.system == BuildSystem::Make {
+            let ignored_after = make_ignored_files(&self.runner.project_dir, &self.target)?;
+            let mut outputs = self.make_outputs.borrow_mut();
+            outputs.retain(|path| ignored_after.contains(path));
+            outputs.extend(ignored_after.difference(&self.make_ignored_before).cloned());
+        }
         let (input, values) = self.inputs()?;
         // Never record a result for a different set of source/config inputs
         // than those observed before the build. Reject changed inputs before
@@ -1933,6 +2012,7 @@ impl<'a> ValidationCache<'a> {
             schema: SCHEMA,
             wrapper,
             snapshot,
+            make_outputs: self.make_outputs.borrow().clone(),
             stages: report
                 .stages
                 .iter()

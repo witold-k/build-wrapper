@@ -17,7 +17,7 @@ pub(crate) fn select_target(
     }
     let supported = matches!(
         system,
-        BuildSystem::Cargo | BuildSystem::Cmake | BuildSystem::Meson
+        BuildSystem::Cargo | BuildSystem::Cmake | BuildSystem::Meson | BuildSystem::Autotools
     );
     if !supported && isolated {
         return Err(format!(
@@ -53,7 +53,8 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<(PathBuf, BuildSystem)>, Strin
     while let Some(dir) = pending.pop() {
         // Yocto work trees contain generated projects and must be built with
         // explicit recipe selection rather than recursively as native projects.
-        if BuildSystem::is_bitbake_build_dir(&dir) || dir.join("oe-init-build-env").is_file() {
+        if BuildSystem::is_bitbake_build_dir(&dir) || dir.join("oe-init-build-env").is_file()
+            || dir.join(".build-wrapper-autotools").is_file() {
             continue;
         }
         if let Some(system) = BuildSystem::detect(&dir) {

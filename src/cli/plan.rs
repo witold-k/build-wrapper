@@ -114,6 +114,15 @@ pub(super) fn prepare_build(options: &Options) -> Result<BuildPlan, String> {
         if options.test_only {
             return test_plan(system, &config, commands, environment);
         }
+        if system == BuildSystem::Autotools {
+            crate::bs::autotools::prepare_target(project, &config.target_dir)?;
+            if setup_mode != SetupMode::Never || configure_only {
+                prepare_command = crate::bs::autotools::bootstrap(project);
+                // Reconfigure on a validation cache miss so flags/source
+                // changes cannot reuse an obsolete configure invocation.
+                setup_mode = SetupMode::Always;
+            }
+        }
         if install {
             install_command =
                 Some(environment.wrap_command(release_install(system, &config, &mut commands)?)?);
@@ -151,7 +160,7 @@ pub(super) fn prepare_build(options: &Options) -> Result<BuildPlan, String> {
                 setup.args.push("--reconfigure".into());
             }
         }
-        if prepare_command.is_some() || (!configure_only && system == BuildSystem::Conan) {
+        if (system == BuildSystem::Meson && prepare_command.is_some()) || (!configure_only && system == BuildSystem::Conan) {
             bootstrap = Some(conan_bootstrap(project, &environment)?);
         }
         commands
@@ -208,6 +217,15 @@ pub(super) fn prepare_recursive(
         return test_plan(system, &BuildConfig::new(project, target), commands, environment);
     }
     let mut prepare = None;
+    let mut setup_mode = options.setup_mode;
+    if system == BuildSystem::Autotools {
+        crate::bs::autotools::prepare_target(project, &target)?;
+        if setup_mode != SetupMode::Never {
+            prepare = crate::bs::autotools::bootstrap(project)
+                .map(|cmd| environment.wrap_command(cmd)).transpose()?;
+            setup_mode = SetupMode::Always;
+        }
+    }
     if let Some((cmd, native_file)) = conan_meson_prepare(project, system, &target) {
         commands
             .setup
@@ -221,7 +239,7 @@ pub(super) fn prepare_recursive(
         prepare = Some(environment.wrap_command(cmd)?);
     }
     let commands = environment.wrap(commands)?;
-    let bootstrap = if prepare.is_some() || system == BuildSystem::Conan {
+    let bootstrap = if (system == BuildSystem::Meson && prepare.is_some()) || system == BuildSystem::Conan {
         Some(conan_bootstrap(project, &environment)?)
     } else {
         None
@@ -231,7 +249,7 @@ pub(super) fn prepare_recursive(
     if let Some(bootstrap) = bootstrap {
         bootstrap.apply(&mut runner);
     }
-    runner.setup_mode = options.setup_mode;
+    runner.setup_mode = setup_mode;
     runner.setup_marker = system.setup_marker(project, &target);
     Ok(BuildPlan {
         runner,
@@ -254,7 +272,17 @@ fn test_plan(
     let project = &config.project_dir;
     commands.test = match system {
         BuildSystem::Conan => Some(crate::bs::conan::native_test(project, &config.target_dir)?),
-        BuildSystem::Make => Some(CommandSpec::new("make").args(["test"])),
+        BuildSystem::Make => commands.test.or_else(|| Some(CommandSpec::new("make").args(["test"]))),
+        BuildSystem::Autotools => {
+            let target = project.join(&config.target_dir);
+            if crate::bs::make::has_target(&target, "check") {
+                commands.test
+            } else if crate::bs::make::has_target(&target, "test") {
+                Some(CommandSpec::new("make").args(["test"]).cwd(target))
+            } else {
+                commands.test
+            }
+        }
         BuildSystem::Just => Some(CommandSpec::new("just").args(["test"])),
         BuildSystem::Lake => Some(CommandSpec::new("lake").args(["test"])),
         _ => commands.test,

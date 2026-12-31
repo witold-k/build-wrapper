@@ -131,10 +131,15 @@ fn validate_target_inner(
             "lakefile.toml",
             "Justfile",
             "pixi.toml",
+            "configure",
+            "configure.ac",
+            "configure.in",
         ]
         .iter()
         .any(|marker| resolved.join(marker).exists())
-        || (resolved.join("Makefile").exists() && !resolved.join("CMakeCache.txt").is_file())
+        || (super::make::makefile(&resolved).is_some()
+            && !resolved.join("CMakeCache.txt").is_file()
+            && !super::autotools::owns_build(project, &resolved))
         || BuildSystem::is_bitbake_build_dir(&resolved)
     {
         return Err(format!(

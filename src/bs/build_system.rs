@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use super::{backend::Backend, bitbake, cargo, cmake, conan, just, lake, make, maven, meson};
+use super::{autotools, backend::Backend, bitbake, cargo, cmake, conan, just, lake, make, maven, meson};
 use crate::{BuildCommands, ExecutionEnvironment};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BuildSystem {
+    Autotools,
     Bitbake,
     Cargo,
     Conan,
@@ -46,6 +47,7 @@ impl BuildConfig {
 impl BuildSystem {
     pub fn parse(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
+            "autotools" | "autoconf" | "configure" => Some(Self::Autotools),
             "bitbake" => Some(Self::Bitbake),
             "conan" => Some(Self::Conan),
             "cargo" => Some(Self::Cargo),
@@ -62,6 +64,7 @@ impl BuildSystem {
     /// One dispatch point; concrete backend commands and policy live in bs/.
     pub(super) fn backend(self) -> &'static dyn Backend {
         match self {
+            Self::Autotools => &autotools::Autotools,
             Self::Bitbake => &bitbake::Bitbake,
             Self::Cargo => &cargo::Cargo,
             Self::Conan => &conan::Conan,
@@ -93,7 +96,7 @@ impl BuildSystem {
         if conan::has_text_recipe(dir) {
             return Some(Self::Conan);
         }
-        [Self::Cmake, Self::Maven, Self::Just, Self::Make]
+        [Self::Cmake, Self::Maven, Self::Autotools, Self::Just, Self::Make]
             .into_iter()
             .find(|system| system.backend().detect(dir))
     }
@@ -158,7 +161,7 @@ impl BuildSystem {
             &config.target_dir,
             &config.setup_args,
         );
-        if commands.setup.is_none() && !config.setup_args.is_empty() {
+        if self != Self::Make && commands.setup.is_none() && !config.setup_args.is_empty() {
             return Err("--configure-arg requires a built-in setup command".into());
         }
         Ok(commands)

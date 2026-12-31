@@ -21,6 +21,12 @@ pub struct CommandSpec {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_autoreconf_needed: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_make_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when_meson_target: Option<MesonTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when_meson_tests: Option<PathBuf>,
@@ -32,6 +38,9 @@ impl CommandSpec {
             program: program.into(),
             args: Vec::new(),
             env: BTreeMap::new(),
+            cwd: None,
+            when_autoreconf_needed: None,
+            when_make_target: None,
             when_meson_target: None,
             when_meson_tests: None,
         }
@@ -43,6 +52,11 @@ impl CommandSpec {
         S: Into<String>,
     {
         self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn cwd(mut self, path: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(path.into());
         self
     }
 

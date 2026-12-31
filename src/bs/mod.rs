@@ -9,6 +9,7 @@ pub mod command;
 pub mod environment;
 pub mod hash;
 
+pub(crate) mod autotools;
 mod backend;
 mod bitbake;
 mod cargo;
@@ -16,7 +17,7 @@ mod cmake;
 pub(crate) mod conan;
 mod just;
 mod lake;
-mod make;
+pub(crate) mod make;
 mod maven;
 mod meson;
 pub(crate) mod meson_relocation;

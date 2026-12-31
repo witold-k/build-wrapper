@@ -46,7 +46,7 @@ fn prepare(command: &CommandSpec, cwd: &Path) -> io::Result<Command> {
     process
         .args(&command.args)
         .envs(&command.env)
-        .current_dir(cwd);
+        .current_dir(command.cwd.as_ref().map(|path| cwd.join(path)).unwrap_or_else(|| cwd.to_path_buf()));
     Ok(process)
 }
 
@@ -130,6 +130,7 @@ pub(crate) fn execute_stage_with_output(
         crate::diagnostics::cargo::json_command(cmd)
     };
     let effective = json_command.as_ref().unwrap_or(cmd);
+    let command_cwd = effective.cwd.as_ref().map(|path| cwd.join(path)).unwrap_or_else(|| cwd.to_path_buf());
     let cpp_capture = !mode.is_live() && crate::diagnostics::cpp::captures(stage);
     let capture_mode = if json_command.is_some() || cpp_capture {
         OutputMode::Capture
@@ -152,13 +153,13 @@ pub(crate) fn execute_stage_with_output(
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 let mut diagnostics = if json_command.is_some() {
-                    crate::diagnostics::cargo::parse(effective, &stdout, cwd, stage)
+                    crate::diagnostics::cargo::parse(effective, &stdout, &command_cwd, stage)
                 } else {
                     Vec::new()
                 };
                 if cpp_capture {
-                    diagnostics.extend(crate::diagnostics::cpp::parse(effective, cwd, stage, &stdout, &stderr));
-                    diagnostics.extend(crate::diagnostics::java::parse(effective, cwd, stage, &stdout, &stderr));
+                    diagnostics.extend(crate::diagnostics::cpp::parse(effective, &command_cwd, stage, &stdout, &stderr));
+                    diagnostics.extend(crate::diagnostics::java::parse(effective, &command_cwd, stage, &stdout, &stderr));
                 }
                 diagnostics
             },

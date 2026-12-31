@@ -127,6 +127,9 @@ impl ExecutionEnvironment {
         wrapped.args.push(std::mem::take(&mut command.program));
         wrapped.args.append(&mut command.args);
         wrapped.env = std::mem::take(&mut command.env);
+        wrapped.cwd = command.cwd.take();
+        wrapped.when_autoreconf_needed = command.when_autoreconf_needed.take();
+        wrapped.when_make_target = command.when_make_target.take();
         wrapped.when_meson_target = command.when_meson_target.take();
         wrapped.when_meson_tests = command.when_meson_tests.take();
         Ok(wrapped)

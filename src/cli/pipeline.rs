@@ -152,7 +152,10 @@ fn run_cached_pipeline(
     // before recipe exports, dependency preparation, setup or compilation.
     let defer_conan_inputs = runner.profile_check.is_some()
         && (system == BuildSystem::Conan || runner.prepare.is_some());
-    let mut before = if defer_conan_inputs {
+    // Autoreconf may materialize configure, Makefile.in and helper scripts.
+    // Establish the source baseline after successful bootstrap, not before.
+    let defer_autotools_inputs = system == BuildSystem::Autotools && runner.prepare.is_some();
+    let mut before = if defer_conan_inputs || defer_autotools_inputs {
         None
     } else {
         Some(match before {
@@ -182,6 +185,16 @@ fn run_cached_pipeline(
             if let Err(err) = &input
                 && (!json || diagnostics)
             {
+                progress::emit(format_args!("Cache input unavailable: {err}"));
+            }
+            before = Some(input);
+        }
+        if defer_autotools_inputs && before.is_none() && stage != Stage::Prepare {
+            if diagnostics {
+                progress::emit(format_args!("Cache: Fingerprinting build inputs after Autotools bootstrap"));
+            }
+            let input = cache.input_before();
+            if let Err(err) = &input && (!json || diagnostics) {
                 progress::emit(format_args!("Cache input unavailable: {err}"));
             }
             before = Some(input);

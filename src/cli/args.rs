@@ -28,7 +28,7 @@ OPTIONS:
 
     --system SYSTEM
         Override automatic build-system detection.
-        Supported: bitbake, cargo, cmake, conan, just, lake, lean, make, maven, meson.
+        Supported: autotools, bitbake, cargo, cmake, conan, just, lake, lean, make, maven, meson.
 
     --update [REMOTE]
         Update the current working copy before setup/build/lint/test.
@@ -64,7 +64,7 @@ OPTIONS:
     -i, --isolated
         Use $HOME/.products/<project path relative to HOME>.
         Existing isolated directories are selected automatically.
-        Supported for Cargo, CMake and Meson.
+        Supported for Autotools, Cargo, CMake and Meson.
 
     --clean
         Clean the selected output directory and exit without building.
@@ -88,7 +88,8 @@ OPTIONS:
         Skip the setup stage; equivalent to --setup never.
 
     --configure-arg ARG
-        Append an argument to CMake, Meson or Conan setup.
+        Append a setup argument to Autotools, CMake, Meson or Conan,
+        or a Make argument (also applied to its tests and install).
         For Conan, shared arguments also reach the build and export-pkg commands.
         May be specified multiple times.
 
@@ -107,7 +108,8 @@ OPTIONS:
 
     --install
         Validate in release mode and install on success without a separate redundant build.
-        Supported: Cargo, CMake, Meson, Conan.
+        Supported: Autotools, Cargo, CMake, Meson, Conan, Make.
+        Autotools/Make install into the selected build directory's stage/ via DESTDIR.
 
     --configure
         Run setup (including Conan preparation for Meson projects), without building.

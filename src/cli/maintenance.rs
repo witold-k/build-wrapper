@@ -144,7 +144,7 @@ pub(super) fn clean_project(options: &Options) -> Result<bool, String> {
     if target.is_some()
         && !matches!(
             system,
-            Some(BuildSystem::Cargo | BuildSystem::Cmake | BuildSystem::Meson | BuildSystem::Conan)
+            Some(BuildSystem::Cargo | BuildSystem::Cmake | BuildSystem::Meson | BuildSystem::Conan | BuildSystem::Autotools)
         )
     {
         return Err(format!(
@@ -154,7 +154,7 @@ pub(super) fn clean_project(options: &Options) -> Result<bool, String> {
     if isolated
         && !matches!(
             system,
-            Some(BuildSystem::Cargo | BuildSystem::Cmake | BuildSystem::Meson)
+            Some(BuildSystem::Cargo | BuildSystem::Cmake | BuildSystem::Meson | BuildSystem::Autotools)
         )
     {
         return Err(format!(

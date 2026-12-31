@@ -276,6 +276,18 @@ impl BltRunner {
     }
 
     pub(crate) fn command_enabled(&self, cmd: &CommandSpec) -> Result<bool, String> {
+        if let Some(path) = &cmd.when_autoreconf_needed
+            && !super::autotools::needs_bootstrap(&self.project_dir.join(path))
+        {
+            return Ok(false);
+        }
+        if let Some(target) = &cmd.when_make_target {
+            let cwd = cmd.cwd.as_ref().map(|path| self.project_dir.join(path))
+                .unwrap_or_else(|| self.project_dir.clone());
+            if !super::make::has_target(&cwd, target) {
+                return Ok(false);
+            }
+        }
         if let Some(inventory) = &cmd.when_meson_tests {
             let path = self.project_dir.join(inventory);
             // If Conan did not configure a Meson build, no Meson test stage
