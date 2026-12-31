@@ -20,7 +20,10 @@ pub fn run_cli() -> i32 {
     let parsed = args::Options::parse(arguments.iter().cloned());
     let json = match &parsed {
         Ok(Some(options)) => options.json(),
-        _ => arguments.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--json"),
+        _ => arguments
+            .iter()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "--json"),
     };
     if json {
         progress::begin_json();
@@ -58,21 +61,35 @@ pub fn run_cli() -> i32 {
             .ok_or_else(|| {
                 "no active multiplexer detected; use --mux-system to select one".to_owned()
             })
-            .and_then(MuxSystem::capture)
-            .and_then(|text| crate::clipboard::copy(&text));
-        if let Err(err) = result {
-            if json {
-                clipboard_error = Some(err);
-            } else {
-                eprintln!("clipboard: {err}");
+            .and_then(|mux| {
+                let text = mux.capture()?;
+                let backend = crate::clipboard::copy_with_backend(&text)?;
+                Ok((mux, backend, text.len()))
+            });
+        match result {
+            Ok((mux, backend, bytes)) => {
+                if !json {
+                    progress::emit(format_args!(
+                        "Clipboard: Copied {bytes} bytes from {} via {backend}",
+                        mux.capture_command().program
+                    ));
+                }
             }
-            if code == 0 {
-                code = 2;
+            Err(err) => {
+                if json {
+                    clipboard_error = Some(err);
+                } else {
+                    eprintln!("clipboard: {err}");
+                }
+                if code == 0 {
+                    code = 2;
+                }
             }
         }
     }
     if json {
-        let mut document = report::take_json().unwrap_or_else(|| serde_json::json!({"success": code == 0}));
+        let mut document =
+            report::take_json().unwrap_or_else(|| serde_json::json!({"success": code == 0}));
         if let Some(err) = error {
             document["error"] = serde_json::Value::String(err);
             document["success"] = false.into();
@@ -85,7 +102,10 @@ pub fn run_cli() -> i32 {
         if !debug.is_empty() {
             document["debug"] = debug.into();
         }
-        println!("{}", serde_json::to_string(&document).expect("JSON value serializes"));
+        println!(
+            "{}",
+            serde_json::to_string(&document).expect("JSON value serializes")
+        );
     }
     code
 }

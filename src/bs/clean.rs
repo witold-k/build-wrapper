@@ -13,7 +13,31 @@ use std::time::Instant;
 /// Validate before running a native clean command as well as before removing
 /// the directory. Never follow symlinks to an output tree.
 pub(super) fn validate_target(project: &Path, target: &Path) -> Result<PathBuf, String> {
+    validate_target_inner(project, target, false)
+}
+
+/// The relocation caller has independently verified Meson's configuration
+/// and the selected project-local output. A project may itself live under a
+/// shared Cargo target directory (for example an integration-test fixture).
+/// Do not extend this exception to explicit clean, cache directories, sibling
+/// projects, or any protected directory within the selected project.
+pub(super) fn validate_relocated_target(project: &Path, target: &Path) -> Result<PathBuf, String> {
+    validate_target_inner(project, target, true)
+}
+
+fn validate_target_inner(
+    project: &Path,
+    target: &Path,
+    relocation: bool,
+) -> Result<PathBuf, String> {
     let path = project.join(target);
+    let relocation_local = relocation
+        && path.strip_prefix(project).is_ok_and(|relative| {
+            !relative.as_os_str().is_empty()
+                && relative
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_)))
+        });
     if !path.is_absolute() {
         return Err("clean requires an absolute project or target path".into());
     }
@@ -32,10 +56,27 @@ pub(super) fn validate_target(project: &Path, target: &Path) -> Result<PathBuf, 
                 }
             }
             Component::Normal(name) => {
-                if matches!(
-                    name.to_str(),
-                    Some(".git" | ".hg" | ".svn" | ".bzr" | ".pijul" | ".pixi" | ".cargo")
-                ) {
+                // Only an ancestor of an actual project nested strictly
+                // inside .cargo/target qualifies. The candidate must be a
+                // traversal-free descendant of that same project. All
+                // components, including the exception, are still checked
+                // below for real directories (never symlinks).
+                let cargo_target_ancestor = relocation_local
+                    && name == ".cargo"
+                    && project
+                        .strip_prefix(resolved.join(name).join("target"))
+                        .is_ok_and(|relative| {
+                            !relative.as_os_str().is_empty()
+                                && relative
+                                    .components()
+                                    .all(|c| matches!(c, Component::Normal(_)))
+                        });
+                if !cargo_target_ancestor
+                    && matches!(
+                        name.to_str(),
+                        Some(".git" | ".hg" | ".svn" | ".bzr" | ".pijul" | ".pixi" | ".cargo")
+                    )
+                {
                     return Err(format!("protected clean target: {}", path.display()));
                 }
                 resolved.push(name);

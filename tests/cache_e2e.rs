@@ -1049,6 +1049,15 @@ esac"#);
 
 #[test]
 fn cargo_install_with_missing_foreign_platform_dependencies_and_shared_target() {
+    cargo_install_with_metadata_recovery(false);
+}
+
+#[test]
+fn cargo_install_repairs_failed_offline_metadata_without_repeating_validation() {
+    cargo_install_with_metadata_recovery(true);
+}
+
+fn cargo_install_with_metadata_recovery(repair_needed: bool) {
     let f = Fixture::new();
     f.file(
         "Cargo.toml",
@@ -1060,6 +1069,15 @@ fn cargo_install_with_missing_foreign_platform_dependencies_and_shared_target() 
         "[build]\ntarget-dir='../shared-target'\n",
     );
     f.file(".gitignore", "Cargo.lock\n.build-wrapper-cache/\n");
+    // The reported repeated-install case already has a resolved lockfile.
+    let lock = f.project.join("Cargo.lock");
+    let generated = Command::new(env!("CARGO"))
+        .current_dir(&f.project)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .unwrap();
+    assert!(generated.status.success(), "{generated:?}");
+    let locked_resolution = fs::read(&lock).unwrap();
     init_remote(&f);
     f.tool("tmux", "printf 'pane output\\n'");
     f.tool("wl-copy", "cat > \"$CLIP_FILE\"");
@@ -1072,8 +1090,23 @@ fn cargo_install_with_missing_foreign_platform_dependencies_and_shared_target() 
 if [ "$1" = metadata ]; then
     case " $* " in
         *' --no-deps '*) ;;
-        *' --filter-platform '*) echo filtered >> "$CALLS";;
-        *) echo 'failed to download foreign dependency in offline mode' >&2; exit 101;;
+        *' --locked '*' --filter-platform '*)
+            echo locked >> "$CALLS"
+            if [ -f "$METADATA_FAIL" ]; then echo 'locked metadata unavailable' >&2; exit 101; fi
+            "$REAL_CARGO" "$@"
+            touch "$METADATA_READY"
+            exit 0;;
+        *' --offline '*' --filter-platform '*)
+            echo filtered >> "$CALLS"
+            if [ "$REPAIR_NEEDED" = 1 ] && [ ! -f "$METADATA_READY" ]; then
+                echo 'missing dependency metadata in offline mode' >&2; exit 101
+            fi
+            if [ -f "$METADATA_FAIL" ]; then echo 'missing dependency metadata in offline mode' >&2; exit 101; fi;;
+        *' --offline '*)
+            if [ ! -f "$METADATA_READY" ] || [ -f "$METADATA_FAIL" ]; then
+                echo 'failed to download foreign dependency in offline mode' >&2; exit 101
+            fi;;
+        *) echo 'unexpected unlocked online metadata probe' >&2; exit 101;;
     esac
 else
     echo "$1" >> "$NATIVE_CALLS"
@@ -1082,11 +1115,16 @@ exec "$REAL_CARGO" "$@"
 "#,
     );
     let native_calls = f.root.join("native-calls");
+    let ready = f.root.join("metadata-ready");
+    let fail = f.root.join("metadata-fail");
     let run = || {
         let output = f
             .command()
             .env("REAL_CARGO", env!("CARGO"))
             .env("NATIVE_CALLS", &native_calls)
+            .env("REPAIR_NEEDED", if repair_needed { "1" } else { "0" })
+            .env("METADATA_READY", &ready)
+            .env("METADATA_FAIL", &fail)
             .arg("--debug")
             .env("WAYLAND_DISPLAY", "test-wayland")
             .env("TMUX", "test-socket,1,1")
@@ -1111,6 +1149,11 @@ exec "$REAL_CARGO" "$@"
             .is_file()
     );
     assert!(f.calls().contains("filtered"));
+    assert_eq!(
+        f.calls().lines().filter(|l| *l == "locked").count(),
+        usize::from(repair_needed)
+    );
+    assert_eq!(fs::read(&lock).unwrap(), locked_resolution);
     let calls = fs::read_to_string(&native_calls).unwrap();
     let (second, diagnostics) = run();
     assert_eq!(
@@ -1125,6 +1168,29 @@ exec "$REAL_CARGO" "$@"
         fs::read_to_string(f.root.join("clipboard")).unwrap(),
         "pane output\n"
     );
+    assert_eq!(
+        f.calls().lines().filter(|l| *l == "locked").count(),
+        usize::from(repair_needed)
+    );
+    assert_eq!(fs::read(&lock).unwrap(), locked_resolution);
+
+    if repair_needed {
+        // If neither offline nor locked metadata is available later, never
+        // reuse a stale receipt or certify an incomplete dependency graph.
+        fs::write(&fail, "").unwrap();
+        let (unavailable, diagnostics) = run();
+        assert_executed(unavailable);
+        assert!(!f.receipt().exists(), "{diagnostics}");
+        assert!(
+            diagnostics.contains("locked metadata unavailable"),
+            "{diagnostics}"
+        );
+        assert!(
+            diagnostics.contains("missing dependency metadata in offline mode"),
+            "{diagnostics}"
+        );
+        assert_eq!(fs::read(&lock).unwrap(), locked_resolution);
+    }
 }
 
 #[test]

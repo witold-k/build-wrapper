@@ -113,14 +113,23 @@ fn captures_each_multiplexer_and_copies_full_payload_on_wayland() {
         f.executable(mux, CAPTURE);
         f.executable("wl-copy", CLIPBOARD);
         let mut command = f.cli();
-        command.args(["--cb"]).env("WAYLAND_DISPLAY", "wayland-0");
+        command
+            .args(["--cb-only"])
+            .env("WAYLAND_DISPLAY", "wayland-0");
         for &(key, value) in envs {
             command.env(key, value);
         }
         let output = command.output().unwrap();
         assert!(output.status.success(), "{mux}: {:?}", output.stderr);
         assert!(output.stdout.is_empty(), "{mux}: {:?}", output.stdout);
-        assert!(output.stderr.is_empty(), "{mux}: {:?}", output.stderr);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "Clipboard: Copied {} bytes from {mux} via wl-copy",
+                "compile: föö\nsecond line\n".len()
+            )),
+            "{mux}: {stderr}"
+        );
         assert_eq!(f.args(), expected_args, "{mux}");
         assert_eq!(f.copied(), "compile: föö\nsecond line\n", "{mux}");
         assert_eq!(f.backend(), "wl-copy", "{mux}");
@@ -134,7 +143,7 @@ fn explicit_mux_override_handles_ambiguous_tmux_compatible_sessions() {
     f.executable("wl-copy", CLIPBOARD);
     let output = f
         .cli()
-        .args(["--cb", "--mux-system", "rmux"])
+        .args(["--cb-only", "--mux-system", "rmux"])
         .env("TMUX", "ambiguous-socket")
         .env("WAYLAND_DISPLAY", "wayland-0")
         .output()
@@ -152,7 +161,7 @@ fn wayland_failure_falls_back_to_xclip_when_x_display_exists() {
     f.executable("xclip", CLIPBOARD);
     let output = f
         .cli()
-        .arg("--cb")
+        .arg("--cb-only")
         .env("TMUX", "socket")
         .env("WAYLAND_DISPLAY", "wayland-0")
         .env("DISPLAY", ":10")
@@ -160,6 +169,7 @@ fn wayland_failure_falls_back_to_xclip_when_x_display_exists() {
         .unwrap();
     assert!(output.status.success(), "{:?}", output.stderr);
     assert_eq!(f.backend(), "xclip");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("via xclip"));
     assert_eq!(f.copied(), "compile: föö\nsecond line\n");
     assert_eq!(
         fs::read_to_string(f.dir.join("clipboard-args")).unwrap(),
@@ -175,13 +185,14 @@ fn xclip_failure_falls_back_to_xsel() {
     f.executable("xsel", CLIPBOARD);
     let output = f
         .cli()
-        .arg("--cb")
+        .arg("--cb-only")
         .env("TMUX", "socket")
         .env("DISPLAY", ":0")
         .output()
         .unwrap();
     assert!(output.status.success(), "{:?}", output.stderr);
     assert_eq!(f.backend(), "xsel");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("via xsel"));
     assert_eq!(
         fs::read_to_string(f.dir.join("clipboard-args")).unwrap(),
         "--clipboard\n--input\n"
@@ -194,7 +205,7 @@ fn missing_backend_or_failed_capture_does_not_report_success() {
     f.executable("tmux", CAPTURE);
     let output = f
         .cli()
-        .arg("--cb")
+        .arg("--cb-only")
         .env("TMUX", "socket")
         .env("WAYLAND_DISPLAY", "wayland-0")
         .output()
@@ -208,7 +219,7 @@ fn missing_backend_or_failed_capture_does_not_report_success() {
     broken.executable("wl-copy", CLIPBOARD);
     let output = broken
         .cli()
-        .arg("--cb")
+        .arg("--cb-only")
         .env("TMUX", "socket")
         .env("WAYLAND_DISPLAY", "wayland-0")
         .output()
@@ -219,13 +230,34 @@ fn missing_backend_or_failed_capture_does_not_report_success() {
 }
 
 #[test]
+fn empty_capture_preserves_existing_clipboard_and_reports_failure() {
+    let f = Fixture::new();
+    f.executable("tmux", "exit 0");
+    f.executable("wl-copy", CLIPBOARD);
+    fs::write(f.dir.join("clipboard"), "previous clipboard").unwrap();
+    let output = f
+        .cli()
+        .arg("--cb-only")
+        .env("TMUX", "socket")
+        .env("WAYLAND_DISPLAY", "wayland-0")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("empty pane capture"), "{stderr}");
+    assert!(!stderr.contains("Clipboard: Copied"));
+    assert_eq!(f.copied(), "previous clipboard");
+    assert!(!f.dir.join("clipboard-backend").exists());
+}
+
+#[test]
 fn invalid_utf8_is_rejected_without_touching_clipboard() {
     let f = Fixture::new();
     f.executable("tmux", "printf '\\377'");
     f.executable("wl-copy", CLIPBOARD);
     let output = f
         .cli()
-        .arg("--cb")
+        .arg("--cb-only")
         .env("TMUX", "socket")
         .env("WAYLAND_DISPLAY", "wayland-0")
         .output()
@@ -236,28 +268,125 @@ fn invalid_utf8_is_rejected_without_touching_clipboard() {
 }
 
 #[test]
-fn cb_alone_does_not_run_build_and_requires_mux_selection_correctly() {
+fn cb_only_does_not_run_build_and_requires_mux_selection_correctly() {
     let f = Fixture::new();
     f.executable("tmux", CAPTURE);
     f.executable("wl-copy", CLIPBOARD);
+    fs::write(
+        f.dir.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
     f.executable("cargo", "printf 'should not execute' >&2; exit 22");
     let output = f.cli().args(["--mux-system", "tmux"]).output().unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("requires --cb"));
 
-    let output = f.cli().arg("--cb").output().unwrap();
+    let output = f.cli().arg("--cb-only").output().unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("no active multiplexer"));
 
     let output = f
         .cli()
-        .arg("--cb")
+        .arg("--cb-only")
         .env("TMUX", "socket")
         .env("WAYLAND_DISPLAY", "wayland-0")
         .output()
         .unwrap();
     assert!(output.status.success(), "{:?}", output.stderr);
     assert_eq!(f.copied(), "compile: föö\nsecond line\n");
+
+    // Explicit copy-only also works with JSON, and rejects build flags.
+    let output = f
+        .cli()
+        .args(["--cb-only", "--json"])
+        .env("TMUX", "socket")
+        .env("WAYLAND_DISPLAY", "wayland-0")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["success"],
+        true
+    );
+    let conflict = f.cli().args(["--cb-only", "--force"]).output().unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).contains("--cb-only copies without building")
+    );
+}
+
+#[test]
+fn cb_alone_runs_default_build_and_shares_cache_with_plain_invocation() {
+    let f = Fixture::new();
+    let project = f.dir.join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("Makefile"), "all:\n").unwrap();
+    let events = f.dir.join("events");
+    f.executable(
+        "make",
+        r#"printf 'build\n' >> "$EVENTS"
+/bin/mkdir -p build
+printf 'artifact' > build/artifact"#,
+    );
+    f.executable(
+        "tmux",
+        r#"test -f build/artifact || exit 99
+printf 'copy\n' >> "$EVENTS"
+printf '%s' "$PANE_TEXT""#,
+    );
+    f.executable("wl-copy", CLIPBOARD);
+    let run = |args: &[&str]| {
+        f.cli()
+            .current_dir(&project)
+            .env("HOME", &f.dir)
+            .env("EVENTS", &events)
+            .env("TMUX", "socket")
+            .env("WAYLAND_DISPLAY", "wayland-0")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    // Bare --cb must auto-detect and build the project before capturing.
+    let first = run(&["--cb"]);
+    assert!(first.status.success(), "{first:?}");
+    assert_eq!(fs::read_to_string(&events).unwrap(), "build\ncopy\n");
+    assert_eq!(f.copied(), "compile: föö\nsecond line\n");
+
+    // Copying is not a build option and must not invalidate validation.
+    let plain = run(&[]);
+    assert!(plain.status.success(), "{plain:?}");
+    assert!(
+        String::from_utf8_lossy(&plain.stderr).contains("Nothing to do."),
+        "{plain:?}"
+    );
+    assert_eq!(fs::read_to_string(&events).unwrap(), "build\ncopy\n");
+    let cached = run(&["--cb"]);
+    assert!(cached.status.success(), "{cached:?}");
+    assert!(
+        String::from_utf8_lossy(&cached.stderr).contains("Nothing to do."),
+        "{cached:?}"
+    );
+    assert_eq!(fs::read_to_string(&events).unwrap(), "build\ncopy\ncopy\n");
+
+    // A real source change triggers the same fresh build for plain pb.
+    fs::write(project.join("Makefile"), "all:\n# changed\n").unwrap();
+    let changed = run(&[]);
+    assert!(changed.status.success(), "{changed:?}");
+    assert_eq!(
+        fs::read_to_string(&events).unwrap(),
+        "build\ncopy\ncopy\nbuild\n"
+    );
+    let cached = run(&["--cb"]);
+    assert!(cached.status.success(), "{cached:?}");
+    assert!(
+        String::from_utf8_lossy(&cached.stderr).contains("Nothing to do."),
+        "{cached:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&events).unwrap(),
+        "build\ncopy\ncopy\nbuild\ncopy\n"
+    );
 }
 
 #[test]

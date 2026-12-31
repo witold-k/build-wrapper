@@ -35,18 +35,22 @@ OPTIONS:
         Uses its native VC executable; optional remote overrides the default.
 
     --latest
-        Fetch all Git remotes, switch to the newest remote branch, then build.
+        Fetch Git remotes, switch to newer branches as they arrive, then build the newest.
         Requires clean tracked files; existing branches are fast-forwarded only.
 
     --vc-system SYSTEM
         Override VC detection for --update: git, svn, mercurial, bazaar, pijul.
 
     --cb
-        Copy the current multiplexer pane and full scrollback to the clipboard.
-        Alone: copy only. With other options: copy after execution, even on failure.
+        Run the requested build/operation, then copy the entire multiplexer
+        pane and scrollback, even on failure. Uses the normal validation cache.
+
+    --cb-only
+        Copy the current multiplexer pane and full scrollback without building.
+        May be combined with --mux-system, --json or --debug.
 
     --mux-system SYSTEM
-        Override --cb detection: tmux, zellij, rmux, psmux.
+        Override clipboard detection for --cb or --cb-only: tmux, zellij, rmux, psmux.
 
     --environment MODE
         Execution environment: auto (default), native, or pixi.
@@ -131,6 +135,7 @@ EXAMPLES:
     build-wrapper --update github
     build-wrapper --cb
     build-wrapper --cb --mux-system rmux
+    build-wrapper --cb-only
     build-wrapper --system cmake --setup always
     build-wrapper --configure -- -DCMAKE_BUILD_TYPE=Release
     build-wrapper -r
@@ -151,14 +156,20 @@ fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Str
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClipboardMode {
+    Off,
+    AfterExecution,
+    Only,
+}
+
 /// Parsed invocation, independent of filesystem discovery or subprocess execution.
 pub(super) struct Options {
     pub(super) project: PathBuf,
     pub(super) system_name: Option<String>,
     pub(super) vc_system_name: Option<String>,
     pub(super) mux_system_name: Option<String>,
-    pub(super) clipboard_only: bool,
-    pub(super) clipboard_conflict: bool,
+    pub(super) clipboard: ClipboardMode,
     pub(super) update: Option<Option<String>>,
     pub(super) latest: bool,
     pub(super) target: Option<PathBuf>,
@@ -189,8 +200,8 @@ impl Options {
         let mut system_name = None;
         let mut vc_system_name = None;
         let mut mux_system_name = None;
-        let mut clipboard_only = false;
-        let mut clipboard_conflict = false;
+        let mut clipboard = ClipboardMode::Off;
+        let mut copy_only_conflict = false;
         let mut update: Option<Option<String>> = None;
         let mut latest = false;
         let mut target = None;
@@ -216,15 +227,22 @@ impl Options {
         let mut project_explicit = false;
         let mut args = args.into_iter().peekable();
         while let Some(arg) = args.next() {
-            if !matches!(arg.as_str(), "--cb" | "--mux-system" | "--help" | "-h") {
-                clipboard_conflict = true;
+            if !matches!(
+                arg.as_str(),
+                "--cb-only" | "--mux-system" | "--json" | "--debug" | "--help" | "-h"
+            ) {
+                copy_only_conflict = true;
             }
             match arg.as_str() {
-                "--cb" => {
-                    if clipboard_only {
-                        return Err("duplicate --cb option".into());
+                "--cb" | "--cb-only" => {
+                    if clipboard != ClipboardMode::Off {
+                        return Err("--cb and --cb-only cannot be repeated or combined".into());
                     }
-                    clipboard_only = true;
+                    clipboard = if arg == "--cb" {
+                        ClipboardMode::AfterExecution
+                    } else {
+                        ClipboardMode::Only
+                    };
                 }
                 "--mux-system" => mux_system_name = Some(take_value(&mut args, &arg)?),
                 "--project" => {
@@ -304,6 +322,9 @@ impl Options {
                 _ => return Err(format!("unknown argument: {arg}\n{}", usage())),
             }
         }
+        if clipboard == ClipboardMode::Only && copy_only_conflict {
+            return Err("--cb-only copies without building; only --mux-system, --json and --debug can be combined with it".into());
+        }
         let output_mode = OutputMode::from_flags(json, error_only);
         force |= setup_mode == SetupMode::Always;
         if test_only
@@ -364,8 +385,7 @@ impl Options {
             system_name,
             vc_system_name,
             mux_system_name,
-            clipboard_only,
-            clipboard_conflict,
+            clipboard,
             update,
             latest,
             target,
@@ -445,6 +465,36 @@ mod tests {
         assert!(usage().starts_with(concat!("build-wrapper ", env!("CARGO_PKG_VERSION"))));
         assert!(parse(&["--update", "--help"]).unwrap().is_none());
         assert!(parse(&["-h"]).unwrap().is_none());
+    }
+
+    #[test]
+    fn clipboard_mode_is_explicit_and_never_implicitly_skips_build() {
+        assert_eq!(parse(&[]).unwrap().unwrap().clipboard, ClipboardMode::Off);
+        assert_eq!(
+            parse(&["--cb"]).unwrap().unwrap().clipboard,
+            ClipboardMode::AfterExecution
+        );
+        assert_eq!(
+            parse(&["--cb", "--mux-system", "tmux"])
+                .unwrap()
+                .unwrap()
+                .clipboard,
+            ClipboardMode::AfterExecution
+        );
+        assert_eq!(
+            parse(&["--cb-only", "--json"]).unwrap().unwrap().clipboard,
+            ClipboardMode::Only
+        );
+        for flags in [
+            &["--cb", "--cb"][..],
+            &["--cb", "--cb-only"],
+            &["--cb-only", "--cb-only"],
+            &["--cb-only", "--force"],
+            &["--install", "--cb-only"],
+            &["--project", "src", "--cb-only"],
+        ] {
+            assert!(parse(flags).is_err(), "{flags:?}");
+        }
     }
 
     #[test]

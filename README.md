@@ -264,7 +264,11 @@ Source files, tool executables and Conan extension code retain metadata checks.
   information falls back to all packages. Shared repository source trees,
   workspace configuration and the workspace lockfile remain conservative
   inputs. If foreign-platform dependencies are unavailable offline, it retries
-  with the compiler host and configured target triples.
+  with the compiler host and configured target triples. If that still fails,
+  it retries the filtered metadata with `--locked` so Cargo can repair missing
+  dependency metadata without changing the lockfile. The configured Cargo
+  offline policy is respected. An unavailable or invalid dependency graph still
+  prevents validation reuse, with Cargo's error included in the diagnostic.
 - The selected backend, target directory, full resolved pipeline and options,
   execution environment, wrapper binary identity, tool executable metadata,
   and selected Rustup/Elan toolchain versions.
@@ -467,20 +471,27 @@ It can be combined with `--update` and `--cb`.
 
 ## Copy multiplexer scrollback to the clipboard
 
-Run `build-wrapper --cb` inside a supported terminal multiplexer to copy
-the current pane **including full scrollback** to the desktop clipboard,
-like `cptx -b` in [console-tools](https://github.com/witold-k/console-tools).
+Run `build-wrapper --cb` inside a supported terminal multiplexer to run the
+normal requested operation and then copy the current pane **including full
+scrollback** to the desktop clipboard. With no other build options, `--cb`
+uses the same default build/lint/test pipeline and validation cache as a bare
+`build-wrapper` invocation. A cache hit still copies the pane without rebuilding.
+Use `--cb-only` to copy without building, like `cptx -b` in
+[console-tools](https://github.com/witold-k/console-tools).
 
 ```sh
-build-wrapper --cb
-build-wrapper --cb --mux-system rmux
+build-wrapper --cb                     # validate, then copy
+build-wrapper --cb --mux-system rmux   # validate, then copy from rmux
+build-wrapper --cb-only                # copy only, no project required
 ```
 
-Used alone, this copies without building. Combined with other options (including
-`--update`, `--recursive`, `--configure` or `--json`), it copies the pane
-after execution, including on failure. Clipboard errors go to stderr and
-preserve an existing nonzero exit code; otherwise they return exit code 2.
-JSON stdout remains unchanged.
+The captured byte count, multiplexer and successful clipboard backend are
+reported on stderr. Empty captures fail without replacing the existing clipboard.
+`--cb` can be combined with other options (including `--update`, `--recursive`,
+`--configure` or `--json`) and copies even on failure. Clipboard errors go to
+stderr and preserve an existing nonzero exit code; otherwise they return exit
+code 2. JSON stdout remains a single report. `--cb-only` accepts
+`--mux-system`, `--json` and `--debug`, but not build options.
 
 | Multiplexer | Detection | Capture command |
 | --- | --- | --- |
@@ -571,11 +582,14 @@ For non-shallow repositories, up to four remote fetches run concurrently using
 without updating shared FETCH_HEAD or running concurrent automatic maintenance
 or commit-graph writes. Shallow repositories fetch sequentially. Each remote
 reports its start, result and elapsed milliseconds.
-Once every fetch succeeds, it selects the remote branch whose tip commit has
-the newest **committer timestamp**. Already-up-to-date branches participate;
+As each fetch completes, its branch inventory is collected and a strictly newer
+safe candidate is checked out immediately. After every fetch succeeds, it
+selects the remote branch whose tip commit has the newest **committer timestamp**.
+Already-up-to-date branches participate;
 this does not mean only refs changed by the latest fetch. Symbolic remote HEAD
-aliases are ignored. Ties prefer the current upstream, then current branch
-name, then `origin`, then lexical full ref order.
+aliases are ignored. Ties prefer the upstream and branch name from the initial
+checkout, then `origin`, then lexical full ref order, independently of fetch
+completion order.
 
 The selected branch is checked out locally and fast-forwarded to the selected
 commit when necessary. An already-selected branch at the same commit needs
@@ -588,9 +602,11 @@ automatic switching; unrelated untracked files can remain, but Git will not
 overwrite conflicting untracked or ignored files.
 
 The wrapper reports the selected remote branch, checked-out local branch and
-full commit ID. No build runs after a failed fetch, switch or fast-forward.
-After success, normal build detection and Pixi resolution run on the checked-out
-branch. JSON includes a `latest` stage before the usual pipeline.
+full commit ID. Completed provisional checkouts remain in place if a later
+fetch fails or the user interrupts the command; no build runs after a failed
+fetch, switch or fast-forward. Provisional selection can create or advance
+additional local tracking branches. After success, normal build detection and
+Pixi resolution run on the checked-out branch. JSON includes a `latest` stage before the usual pipeline.
 `--latest` is Git-only and cannot be combined with `--update`, `--vc-system`,
 `--clean`, `--mrproper`, `--configure` or `--recursive`.
 
@@ -709,7 +725,11 @@ loading an old absolute native-file path. The affected validation receipt is
 invalidated. A stale parent build directory is regenerated together with
 its nested outputs. Healthy independent configurations, other output
 profiles, source and Git-tracked directories, and symlinked/external targets
-are not automatically removed. Test-only runs and native Meson builds with
+are not automatically removed. A verified project nested inside a shared
+`.cargo/target` directory can recover its own relocated build without granting
+cleanup access to the Cargo directory, its caches, or sibling projects.
+Ordinary explicit clean retains its existing protected-path checks.
+Test-only runs and native Meson builds with
 `--no-setup` do not perform this cleanup. No general retry or cleanup of unrelated build
 failures is attempted.
 
@@ -942,6 +962,7 @@ build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
               [--configure-arg ARG] [--configure -- ARGS...]
               [--install | --test] [--force] [-i | --isolated] [-r | --recursive [DIR]]
               [--no-setup] [--recipe RECIPE] [--test-task TASK] [--json]
+build-wrapper --cb-only [--mux-system SYSTEM] [--json] [--debug]
 ```
 
 | Option | Description |
@@ -950,8 +971,9 @@ build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
 | `--system SYSTEM` | Select `bitbake`, `cargo`, `conan`, `cmake`, `meson`, `maven`, `just`, `make`, `lake` or `lean` |
 | `--update [REMOTE]` | Update the repository before build/lint/test, optionally overriding the remote |
 | `--latest` | Fetch all Git remotes, switch to the branch with the newest tip commit, then build |
-| `--cb` | Copy pane and scrollback after execution, or copy only when used alone |
-| `--mux-system SYSTEM` | Override multiplexer detection for `--cb` (tmux, zellij, rmux, psmux) |
+| `--cb` | Run the normal requested operation (even when used alone), then copy pane and scrollback |
+| `--cb-only` | Copy pane and scrollback without running a project pipeline |
+| `--mux-system SYSTEM` | Override multiplexer detection for `--cb` or `--cb-only` (tmux, zellij, rmux, psmux) |
 | `--vc-system SYSTEM` | Override VC detection for `--update` |
 | `--environment MODE` | Select `auto` (default), `native`, or require `pixi` |
 | `--pixi-env NAME` | Select a named Pixi environment (requires a Pixi manifest) |

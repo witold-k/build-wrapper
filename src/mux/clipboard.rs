@@ -74,6 +74,11 @@ fn copy_with(program: &str, args: &[&str], text: &str) -> io::Result<()> {
 
 /// Copy once, using the first successful clipboard backend.
 pub fn copy(text: &str) -> Result<(), String> {
+    copy_with_backend(text).map(|_| ())
+}
+
+/// Report the backend that actually accepted the payload for CLI diagnostics.
+pub(crate) fn copy_with_backend(text: &str) -> Result<&'static str, String> {
     #[cfg(windows)]
     {
         let script = "[Console]::InputEncoding=[Text.UTF8Encoding]::new($false); $t=[Console]::In.ReadToEnd(); Set-Clipboard -Value $t";
@@ -82,6 +87,7 @@ pub fn copy(text: &str) -> Result<(), String> {
             &["-NoProfile", "-NonInteractive", "-Command", script],
             text,
         )
+        .map(|_| "powershell.exe")
         .map_err(|err| format!("Windows clipboard unavailable: {err}"));
     }
     #[cfg(not(windows))]
@@ -89,7 +95,7 @@ pub fn copy(text: &str) -> Result<(), String> {
         let mut errors = Vec::new();
         for (program, args) in candidates() {
             match copy_with(program, args, text) {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(program),
                 Err(err) => errors.push(format!("{program}: {err}")),
             }
         }

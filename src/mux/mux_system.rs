@@ -104,8 +104,15 @@ impl MuxSystem {
                 String::from_utf8_lossy(&output.stderr).trim()
             ));
         }
-        String::from_utf8(output.stdout)
-            .map_err(|e| format!("{} returned non-UTF-8 pane text: {e}", command.program))
+        let text = String::from_utf8(output.stdout)
+            .map_err(|e| format!("{} returned non-UTF-8 pane text: {e}", command.program))?;
+        if text.is_empty() {
+            return Err(format!(
+                "{} returned an empty pane capture; clipboard unchanged",
+                command.program
+            ));
+        }
+        Ok(text)
     }
 }
 

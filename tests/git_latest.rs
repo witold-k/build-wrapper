@@ -6,9 +6,11 @@
 use build_wrapper::{RunReport, Stage, StageStatus};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -209,7 +211,7 @@ fn refuses_dirty_ahead_and_failed_remote_without_building() {
     let r = Repos::new();
     let base = r.head();
     git(&r.origin, &["switch", "-c", "winner"]);
-    commit(&r.origin, "remote", "2022-01-01T00:00:00Z");
+    let remote_tip = commit(&r.origin, "remote", "2022-01-01T00:00:00Z");
     fs::write(r.checkout.join("payload"), "uncommitted").unwrap();
     let failure = report(r.run(&[]), false);
     assert_eq!(r.head(), base);
@@ -234,8 +236,15 @@ fn refuses_dirty_ahead_and_failed_remote_without_building() {
             r.root.join("missing").to_str().unwrap(),
         ],
     );
-    report(r.run(&[]), false);
-    assert_eq!(r.head(), base);
+    // A failed remote still prevents building, but a completed successful
+    // fetch may already have selected a strictly newer branch.
+    let failure = report(r.run(&[]), false);
+    assert_eq!(r.head(), remote_tip);
+    assert!(
+        failure.stages[0]
+            .stderr
+            .contains("Provisional checkout: winner")
+    );
     git(
         &r.checkout,
         &["remote", "set-url", "other", r.other.to_str().unwrap()],
@@ -350,4 +359,188 @@ fn latest_fetches_remotes_concurrently_and_skips_redundant_switch_and_merge() {
         fs::read(r.checkout.join(".git/FETCH_HEAD")).unwrap(),
         fetch_head
     );
+}
+
+// A real local Git upload-pack is blocked until explicitly released; no
+// sleep-based assumption about which remote completes first is required.
+struct FetchGate {
+    release: PathBuf,
+    ready: PathBuf,
+}
+impl FetchGate {
+    fn new(r: &Repos, remote: &str) -> Self {
+        let release = r.root.join(format!("release-{remote}"));
+        let ready = r.root.join(format!("ready-{remote}"));
+        let script = r.root.join(format!("gate-{remote}"));
+        fs::write(&script, format!("#!/bin/sh\ntouch '{}'\ni=0\nwhile [ ! -f '{}' ]; do\n i=$((i + 1))\n [ \"$i\" -lt 400 ] || exit 1\n sleep 0.1\ndone\nexec git-upload-pack \"$@\"\n", ready.display(), release.display())).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        git(
+            &r.checkout,
+            &[
+                "config",
+                &format!("remote.{remote}.uploadpack"),
+                script.to_str().unwrap(),
+            ],
+        );
+        Self { release, ready }
+    }
+    fn release(&self) {
+        fs::write(&self.release, "").unwrap();
+    }
+}
+impl Drop for FetchGate {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.release, "");
+    }
+}
+
+fn await_condition(mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while !ready() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for provisional checkout"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn spawn_latest(r: &Repos) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_build-wrapper"))
+        .current_dir(&r.checkout)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["--latest", "--environment", "native", "--json"])
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn await_provisional(r: &Repos, gate: &FetchGate, branch: &str, tip: &str) {
+    await_condition(|| {
+        gate.ready.exists()
+            && r.head() == tip
+            && r.branch() == branch
+            && git_command(&r.checkout)
+                .args(["config", "--get", &format!("branch.{branch}.merge")])
+                .output()
+                .unwrap()
+                .status
+                .success()
+    });
+}
+
+#[test]
+fn switches_before_slow_remote_completes_then_selects_final_newest() {
+    let r = Repos::new();
+    git(&r.origin, &["switch", "-c", "fast"]);
+    let fast = commit(&r.origin, "fast", "2022-01-01T00:00:00Z");
+    git(&r.other, &["switch", "-c", "slow"]);
+    let slow = commit(&r.other, "slow", "2023-01-01T00:00:00Z");
+    let gate = FetchGate::new(&r, "other");
+    let mut child = spawn_latest(&r);
+    await_provisional(&r, &gate, "fast", &fast);
+    assert!(child.try_wait().unwrap().is_none());
+    assert_eq!(
+        fs::read_to_string(r.checkout.join("payload")).unwrap(),
+        "fast"
+    );
+    gate.release();
+    let result = report(child.wait_with_output().unwrap(), true);
+    assert_eq!(r.head(), slow);
+    assert_eq!(r.branch(), "slow");
+    assert_eq!(result.stages[2].stdout, "slow");
+    let notes = &result.stages[0].stderr;
+    assert!(
+        notes.find("Provisional checkout: fast").unwrap()
+            < notes.find("Fetch other: Succeeded").unwrap()
+    );
+    assert!(notes.contains("Latest remote branch: other/slow"));
+}
+
+#[test]
+fn interrupt_keeps_provisional_checkout_without_waiting_for_other_remote() {
+    let r = Repos::new();
+    git(&r.origin, &["switch", "-c", "fast"]);
+    let fast = commit(&r.origin, "fast", "2022-01-01T00:00:00Z");
+    git(&r.other, &["switch", "-c", "slow"]);
+    commit(&r.other, "slow", "2023-01-01T00:00:00Z");
+    let gate = FetchGate::new(&r, "other");
+    let mut child = spawn_latest(&r);
+    await_provisional(&r, &gate, "fast", &fast);
+    assert!(child.try_wait().unwrap().is_none());
+    // Like a terminal Ctrl+C, signal the wrapper and its child Git processes.
+    let status = Command::new("kill")
+        .args(["-INT", "--", &format!("-{}", child.id())])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert_eq!(r.head(), fast);
+    assert_eq!(r.branch(), "fast");
+    assert_eq!(
+        fs::read_to_string(r.checkout.join("payload")).unwrap(),
+        "fast"
+    );
+    assert!(git(&r.checkout, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn final_tie_break_uses_original_upstream_not_provisional_branch() {
+    let r = Repos::new();
+    let winner = commit(&r.origin, "original-upstream", "2022-01-01T00:00:00Z");
+    git(&r.other, &["switch", "-c", "fast"]);
+    let fast = commit(&r.other, "fast", "2022-01-01T00:00:00Z");
+    let gate = FetchGate::new(&r, "origin");
+    let child = spawn_latest(&r);
+    await_provisional(&r, &gate, "fast", &fast);
+    gate.release();
+    report(child.wait_with_output().unwrap(), true);
+    assert_eq!(r.head(), winner);
+    assert_eq!(r.branch(), "main");
+}
+
+#[test]
+fn unsafe_provisional_candidate_does_not_block_safe_checkout_or_discard_commits() {
+    let r = Repos::new();
+    git(&r.origin, &["switch", "-c", "safe"]);
+    let safe = commit(&r.origin, "safe", "2022-01-01T00:00:00Z");
+    git(&r.origin, &["switch", "-c", "unsafe"]);
+    commit(&r.origin, "remote-unsafe", "2023-01-01T00:00:00Z");
+    git(&r.checkout, &["switch", "-c", "unsafe"]);
+    let local = commit(&r.checkout, "local-only", "2024-01-01T00:00:00Z");
+    git(&r.checkout, &["switch", "main"]);
+    let gate = FetchGate::new(&r, "other");
+    let child = spawn_latest(&r);
+    await_provisional(&r, &gate, "safe", &safe);
+    gate.release();
+    let failure = report(child.wait_with_output().unwrap(), false);
+    assert!(
+        failure.stages[0]
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("ahead of or diverged")
+    );
+    assert_eq!(r.head(), safe);
+    assert_eq!(git(&r.checkout, &["rev-parse", "refs/heads/unsafe"]), local);
+}
+
+#[test]
+fn can_select_a_branch_in_an_unborn_checkout() {
+    let r = Repos::new();
+    let expected = r.head();
+    fs::remove_dir_all(&r.checkout).unwrap();
+    fs::create_dir(&r.checkout).unwrap();
+    git(&r.checkout, &["init", "-b", "main"]);
+    git(
+        &r.checkout,
+        &["remote", "add", "origin", r.origin.to_str().unwrap()],
+    );
+    report(r.run(&[]), true);
+    assert_eq!(r.head(), expected);
+    assert_eq!(r.branch(), "main");
 }

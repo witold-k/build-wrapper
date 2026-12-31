@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use super::args::Options;
+use super::args::{ClipboardMode, Options};
 use super::{maintenance, pipeline, plan, recursive, report};
 use crate::MuxSystem;
 
-pub(super) fn run(mut options: Options, clipboard: &mut Option<Option<MuxSystem>>) -> Result<bool, String> {
-    if options.clipboard_only {
+pub(super) fn run(
+    mut options: Options,
+    clipboard: &mut Option<Option<MuxSystem>>,
+) -> Result<bool, String> {
+    if options.clipboard != ClipboardMode::Off {
         let mux = options
             .mux_system_name
             .as_deref()
@@ -15,11 +18,11 @@ pub(super) fn run(mut options: Options, clipboard: &mut Option<Option<MuxSystem>
             })
             .transpose()?;
         *clipboard = Some(mux);
-        if !options.clipboard_conflict {
+        if options.clipboard == ClipboardMode::Only {
             return Ok(true);
         }
     } else if options.mux_system_name.is_some() {
-        return Err("--mux-system requires --cb".into());
+        return Err("--mux-system requires --cb or --cb-only".into());
     }
     if let Some(root) = &options.recursive {
         options.validate_recursive()?;

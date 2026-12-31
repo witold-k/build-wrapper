@@ -171,14 +171,14 @@ pub(crate) fn recover(
     // Validate all candidates before the first removal. This also rejects
     // source trees and Git-tracked files, even if metadata claims relocation.
     for dir in &stale {
-        super::clean::validate_target(project, dir)?;
+        super::clean::validate_relocated_target(project, dir)?;
     }
     let mut removed = Vec::new();
     for dir in stale {
         if !relocated(project, &dir) {
             continue;
         }
-        super::clean::validate_target(project, &dir)?;
+        super::clean::validate_relocated_target(project, &dir)?;
         match fs::remove_dir_all(&dir) {
             Ok(()) => removed.push(dir),
             Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -273,6 +273,60 @@ mod tests {
         );
         assert!(old_copy.exists() && current.0.join("cpp/meson.build").exists());
         assert!(repair().unwrap().is_empty());
+    }
+
+    #[test]
+    fn moved_project_inside_shared_cargo_target_recovers_only_its_output() {
+        let old = Fixture::new();
+        let host = Fixture::new();
+        let cargo = host.0.join(".cargo");
+        let project_path = cargo.join("target/build-wrapper-e2e/project");
+        fs::create_dir_all(project_path.join("cpp")).unwrap();
+        fs::write(project_path.join("meson.build"), "project('fixture')").unwrap();
+        fs::write(project_path.join("cpp/meson.build"), "project('fixture')").unwrap();
+        let current = Fixture(project_path);
+        let stale = current.config("build", &old.0);
+        let sibling = cargo.join("target/build-wrapper-e2e/sibling");
+        let registry = cargo.join("registry/src/project");
+        fs::create_dir_all(&sibling).unwrap();
+        fs::create_dir_all(registry.join("build")).unwrap();
+        fs::write(sibling.join("keep"), "sibling").unwrap();
+        fs::write(registry.join("build/keep"), "registry").unwrap();
+
+        // The exception must not apply to ordinary explicit cleanup.
+        assert!(super::super::clean::validate_target(&current.0, &stale).is_err());
+        let validate =
+            |path: &Path| super::super::clean::validate_relocated_target(&current.0, path);
+        assert!(validate(&stale).is_ok());
+        for protected in [
+            cargo.clone(),
+            cargo.join("target"),
+            sibling.clone(),
+            registry.join("build"),
+            current.0.join("../sibling"),
+            current.0.join(".cargo/target/build"),
+            current.0.join(".git/build"),
+            current.0.join(".pixi/envs/build"),
+            current.0.clone(),
+        ] {
+            assert!(
+                validate(&protected).is_err(),
+                "accepted {}",
+                protected.display()
+            );
+        }
+        assert!(
+            super::super::clean::validate_relocated_target(&registry, &registry.join("build"))
+                .is_err()
+        );
+        assert_eq!(
+            recover(&current.0, BuildSystem::Meson, Path::new("build")).unwrap(),
+            vec![stale.clone()]
+        );
+        assert!(!stale.exists());
+        assert!(current.0.join("meson.build").is_file());
+        assert!(sibling.join("keep").is_file());
+        assert!(registry.join("build/keep").is_file());
     }
 
     #[cfg(unix)]

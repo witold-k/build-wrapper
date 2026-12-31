@@ -237,8 +237,25 @@ fn probe(
     let cmd = environment.wrap_command(CommandSpec::new(program).args(args.iter().copied()))?;
     let output = process::execute(&cmd, project)?;
     if !output.status.success() {
+        // Preserve the actual Cargo metadata failure rather than hiding the
+        // cause behind exit 101. Bound diagnostics and keep them local to the
+        // validation report (the receipt contains only fingerprints).
+        let reason = if program == "cargo" && args.first() == Some(&"metadata") {
+            String::from_utf8_lossy(&output.stderr)
+                .trim()
+                .chars()
+                .take(1024)
+                .collect::<String>()
+        } else {
+            String::new()
+        };
+        let detail = if reason.is_empty() {
+            String::new()
+        } else {
+            format!(": {reason}")
+        };
         return Err(format!(
-            "{program} {} probe failed ({})",
+            "{program} {} probe failed ({}){detail}",
             args.join(" "),
             output.status
         )
@@ -544,7 +561,38 @@ fn cargo_inputs(
             for platform in &platforms {
                 filtered.extend(["--filter-platform", platform.as_str()]);
             }
-            probe(environment, project, "cargo", &filtered)?
+            match probe(environment, project, "cargo", &filtered) {
+                Ok(bytes) => bytes,
+                Err(offline_error) => {
+                    // A successful build does not necessarily populate every
+                    // Cargo metadata input (e.g. a missing index entry or a
+                    // dependency source required only for resolution). Allow
+                    // Cargo to acquire those inputs, but never let this cache
+                    // repair change an existing dependency resolution.
+                    // Cargo's configured offline mode still applies.
+                    timing(
+                        diagnostics,
+                        started,
+                        format_args!(
+                            "Cargo filtered metadata unavailable offline; retrying with --locked"
+                        ),
+                    );
+                    let mut locked = filtered.clone();
+                    locked[1] = "--locked";
+                    let repaired =
+                        probe(environment, project, "cargo", &locked).map_err(|err| {
+                            format!("{offline_error}; locked metadata retry failed: {err}")
+                        })?;
+                    // The repair may have filled the local cache. Prefer the
+                    // same offline graph that the next invocation will use,
+                    // including all-platform metadata if now available. If
+                    // both probes still fail, the verified locked graph is
+                    // sufficient, not a guessed or partial dependency list.
+                    probe(environment, project, "cargo", &args)
+                        .or_else(|_| probe(environment, project, "cargo", &filtered))
+                        .unwrap_or(repaired)
+                }
+            }
         }
     };
     timing(diagnostics, started, format_args!("Cargo metadata"));
