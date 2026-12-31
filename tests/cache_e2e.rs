@@ -1391,6 +1391,144 @@ fn persists_sample_memo_and_displays_backend_phase_timings() {
 }
 
 #[test]
+fn nested_conan_project_ignores_unrelated_repository_sources() {
+    use std::os::unix::fs::symlink;
+
+    let mut f = Fixture::new();
+    let repository = f.project.clone();
+    f.project = repository.join("meta-layer/meta-cide/recipes-compress/zlib");
+    fs::create_dir_all(&f.project).unwrap();
+    f.file("zlib.bb", "inherit simplecmake encapsulate\n");
+    f.file("source.c", "original source\n");
+    f.file("conanfile.py", "# stub recipe\n");
+    f.file("build-wrapper.toml", "[conan]\nlocal_recipes = ['local']\n");
+    f.file("local/conanfile.py", "# local dependency recipe\n");
+
+    let classes = repository.join("meta-layer/meta-cide/classes");
+    fs::create_dir_all(&classes).unwrap();
+    symlink("missing.bbclass", classes.join("mesonproperties.bbclass")).unwrap();
+    fs::write(classes.join("unrelated.bbclass"), "class metadata").unwrap();
+    git(&repository, &["init", "-b", "main"]);
+    // A submodule inside the recipe is a real input; an unrelated
+    // submodule elsewhere in the enclosing repository is not.
+    let origin = f.root.join("submodule-origin");
+    fs::create_dir(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    fs::write(origin.join("source.h"), "header").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "initial"]);
+    let local_submodule = repository.join("meta-layer/meta-cide/recipes-compress/zlib/vendor");
+    let other_submodule = repository.join("other/vendor");
+    for path in [&local_submodule, &other_submodule] {
+        git(
+            &repository,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                origin.to_str().unwrap(),
+                path.strip_prefix(&repository).unwrap().to_str().unwrap(),
+            ],
+        );
+    }
+    git(&repository, &["add", "."]);
+    git(&repository, &["commit", "-m", "initial"]);
+
+    f.tool(
+        "conan",
+        r#"
+echo "$1" >> "$CALLS"
+test ! -f "$FAIL"
+case "$1" in
+profile) echo '["default"]';;
+remote) echo '[]';;
+build) mkdir -p build; echo artifact > build/artifact;;
+esac"#,
+    );
+    f.tool("python3", r#"printf '{"records":[],"installed":null}\n'"#);
+    fs::create_dir(f.root.join("conan-home/p")).unwrap();
+
+    let result = f.command().arg("--debug").output().unwrap();
+    let diagnostics = json_debug(&result);
+    assert_executed(report(result, true));
+    assert!(f.receipt().is_file(), "{diagnostics}");
+    assert_hit(&f, &[], false);
+    assert_hit(&f, &[], false);
+
+    // Independent edits and repaired links elsewhere in the enclosing
+    // checkout must neither run Conan nor invalidate the receipt.
+    fs::write(classes.join("unrelated.bbclass"), "changed").unwrap();
+    fs::write(classes.join("missing.bbclass"), "now available").unwrap();
+    assert_hit(&f, &[], false);
+    fs::remove_file(classes.join("missing.bbclass")).unwrap();
+    assert_hit(&f, &[], false);
+    git(
+        &other_submodule,
+        &["commit", "--allow-empty", "-m", "unrelated revision"],
+    );
+    assert_hit(&f, &[], false);
+    git(
+        &local_submodule,
+        &["commit", "--allow-empty", "-m", "new local revision"],
+    );
+    assert_executed(f.run(&[]));
+    assert_hit(&f, &[], false);
+
+    // The local source, metadata, configured dependency recipes and
+    // actual build output still invalidate the receipt.
+    for (path, content) in [
+        ("source.c", "changed source"),
+        ("zlib.bb", "updated metadata"),
+        ("local/conanfile.py", "# changed dependency recipe"),
+        ("conanfile.py", "# changed root recipe"),
+        ("build/artifact", "modified output"),
+    ] {
+        f.file(path, content);
+        assert_executed(f.run(&[]));
+        assert_hit(&f, &[], false);
+    }
+}
+
+#[test]
+fn conan_dangling_optional_source_link_is_tracked() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new();
+    f.file("conanfile.py", "# stub recipe\n");
+    let target = f.root.join("optional-justfile");
+    symlink(&target, f.project.join("Justfile")).unwrap();
+    f.tool(
+        "conan",
+        r#"
+echo "$1" >> "$CALLS"
+case "$1" in
+profile) echo '["default"]';;
+remote) echo '[]';;
+build) mkdir -p build; echo artifact > build/artifact;;
+esac"#,
+    );
+    f.tool("python3", r#"printf '{"records":[],"installed":null}\n'"#);
+    fs::create_dir(f.root.join("conan-home/p")).unwrap();
+
+    let result = f.command().arg("--debug").output().unwrap();
+    let diagnostics = json_debug(&result);
+    assert_executed(report(result, true));
+    assert!(f.receipt().is_file(), "{diagnostics}");
+    assert_hit(&f, &[], false);
+    // A formerly absent target becoming available is a source change.
+    fs::write(&target, "default:").unwrap();
+    assert_executed(f.run(&[]));
+    assert_hit(&f, &[], false);
+    fs::write(&target, "changed:").unwrap();
+    assert_executed(f.run(&[]));
+    assert_hit(&f, &[], false);
+    fs::remove_file(&target).unwrap();
+    assert_executed(f.run(&[]));
+    assert_hit(&f, &[], false);
+}
+
+#[test]
 fn conan_inventory_excludes_work_trees_and_tracks_published_packages() {
     use std::os::unix::fs::symlink;
     let f = Fixture::new();

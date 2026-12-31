@@ -43,7 +43,8 @@ fn tree(hash: &mut Hash, root: &Path, excluded: &[PathBuf], content: bool) -> Fa
 
 // Conan stores symlinks in exported recipes and packages. A dangling link is
 // an observable inventory state, not a reason to reject the whole cache.
-// For source and build output trees retain the existing strict behavior.
+// Native Conan source trees can also contain optional links (e.g. Justfile).
+// Other source and build output trees retain the existing strict behavior.
 fn inventory_tree(
     hash: &mut Hash,
     root: &Path,
@@ -1403,18 +1404,54 @@ impl<'a> ValidationCache<'a> {
         let mut roots = BTreeSet::new();
         roots.insert(project.clone());
         if let Some(root) = project.ancestors().find(|p| p.join(".git").exists()) {
-            roots.insert(root.to_path_buf());
-            // A branch switch with identical files can still influence builds.
-            let output =
-                process::execute(&CommandSpec::new("git").args(["rev-parse", "HEAD"]), root)?;
-            if !output.status.success() {
-                return Err("cannot identify Git HEAD".into());
+            // Conan recipes are independent projects, even when placed deep
+            // inside a larger checkout (e.g. a CIDE layer). Never promote an
+            // enclosing repository to a Conan source root. Local recipe
+            // exports are confined to the project by conan_bootstrap.
+            let nested_conan = self.system == BuildSystem::Conan && root != project;
+            if !nested_conan {
+                roots.insert(root.to_path_buf());
             }
-            hash.bytes(&output.stdout);
-            for args in [
-                vec!["branch", "--show-current"],
-                vec!["submodule", "status", "--recursive"],
-            ] {
+            // A branch switch with identical files can still influence builds.
+            for args in [["rev-parse", "HEAD"], ["branch", "--show-current"]] {
+                let output = process::execute(&CommandSpec::new("git").args(args), root)?;
+                if !output.status.success() {
+                    return Err("cannot identify Git source revision".into());
+                }
+                hash.bytes(&output.stdout);
+            }
+            let mut args = vec!["submodule", "status", "--recursive"];
+            let mut inspect_submodules = true;
+            if nested_conan {
+                let path = project
+                    .strip_prefix(root)?
+                    .to_str()
+                    .ok_or("non-UTF8 Conan project path")?;
+                // git submodule status rejects an untracked pathspec. Check
+                // for tracked gitlinks, then scope recursive status to the
+                // project instead of consulting unrelated CIDE submodules.
+                let tracked = process::execute(
+                    &CommandSpec::new("git").args([
+                        "--literal-pathspecs",
+                        "ls-files",
+                        "--stage",
+                        "-z",
+                        "--",
+                        path,
+                    ]),
+                    root,
+                )?;
+                if !tracked.status.success() {
+                    return Err("cannot identify Conan project Git submodules".into());
+                }
+                inspect_submodules = tracked
+                    .stdout
+                    .split(|byte| *byte == 0)
+                    .any(|entry| entry.starts_with(b"160000 "));
+                args.insert(0, "--literal-pathspecs");
+                args.extend(["--", path]);
+            }
+            if inspect_submodules {
                 let output = process::execute(&CommandSpec::new("git").args(args), root)?;
                 if !output.status.success() {
                     return Err("cannot identify Git source revision".into());
@@ -1574,7 +1611,13 @@ impl<'a> ValidationCache<'a> {
                 return Err("output overlaps source root".into());
             }
             let root_started = Instant::now();
-            let count = tree(&mut hash, root, &excluded, true)?;
+            let count = inventory_tree(
+                &mut hash,
+                root,
+                &excluded,
+                true,
+                self.system == BuildSystem::Conan,
+            )?;
             files += count;
             if root != project {
                 timing(

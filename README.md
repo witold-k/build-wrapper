@@ -258,7 +258,15 @@ Source files, tool executables and Conan extension code retain metadata checks.
 
 - Project source files (including uncommitted and ignored inputs), Git state
   and recursive submodule revisions; known workspace configuration and
-  lockfiles. Cargo's offline metadata also resolves local path dependencies.
+  lockfiles. Native Conan projects nested inside a larger Git checkout
+  (for example a generated CIDE recipe) scan only their own source directory,
+  including declared local recipe directories and their own submodules.
+  The enclosing Git HEAD/branch and known ancestor configuration remain
+  conservative inputs, but unrelated sibling file edits and broken links
+  no longer disable caching. Dangling optional links inside a Conan source
+  directory are tracked as absent targets; resolving or changing a link
+  invalidates the receipt. External directory symlinks remain unsupported.
+  Cargo's offline metadata also resolves local path dependencies.
   Its dependency scan is restricted to the current package (or default
   workspace members) and the resolved transitive dependencies; missing graph
   information falls back to all packages. Shared repository source trees,
