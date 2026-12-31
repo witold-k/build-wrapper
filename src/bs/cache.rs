@@ -1644,6 +1644,34 @@ impl<'a> ValidationCache<'a> {
         }
         Ok((hash.finish(), values))
     }
+    // projectsetup acquires its pinned source during the Conan build, so
+    // fingerprint its Git metadata as output evidence, not pre-build input.
+    // The ordinary tree inventory deliberately excludes .git; a commit with
+    // identical files (including a submodule gitlink) must still invalidate
+    // a receipt. The source folder is shared with release-install builds.
+    fn native_conan_source_revision(&self, hash: &mut Hash) -> Fallible<()> {
+        let source = self.runner.project_dir.join("build/projectsetup-source");
+        if !source.join(".projectsetup-source-id").is_file() {
+            return Ok(());
+        }
+        hash.file(&source.join(".projectsetup-source-id"), true)?;
+        if source.join(".git").exists() {
+            hash.bytes(b"projectsetup native Git source");
+            for args in [
+                &["rev-parse", "HEAD"][..],
+                &["submodule", "status", "--recursive"][..],
+            ] {
+                let output =
+                    process::execute(&CommandSpec::new("git").args(args.iter().copied()), &source)?;
+                if !output.status.success() {
+                    return Err("cannot identify projectsetup native Git source revision".into());
+                }
+                hash.bytes(&output.stdout);
+            }
+        }
+        Ok(())
+    }
+
     fn snapshot_with_inputs(
         &self,
         input: String,
@@ -1661,6 +1689,9 @@ impl<'a> ValidationCache<'a> {
         }
         if count == 0 {
             return Err("no output evidence".into());
+        }
+        if self.system == BuildSystem::Conan {
+            self.native_conan_source_revision(&mut output)?;
         }
         timing(
             self.diagnostics,

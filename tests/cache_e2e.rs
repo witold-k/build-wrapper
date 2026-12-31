@@ -1491,6 +1491,62 @@ esac"#,
 }
 
 #[test]
+fn native_conan_source_and_submodule_commit_only_changes_invalidate_receipt() {
+    let f = Fixture::new();
+    f.file("conanfile.py", "# stub recipe\n");
+    f.file("build/projectsetup-source/source.c", "source\n");
+    f.file("build/projectsetup-source/.projectsetup-source-id", "pin\n");
+    let source = f.project.join("build/projectsetup-source");
+    let origin = f.root.join("submodule-origin");
+    fs::create_dir(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    fs::write(origin.join("source.h"), "header").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "initial"]);
+    git(&source, &["init", "-b", "main"]);
+    git(
+        &source,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            origin.to_str().unwrap(),
+            "vendor",
+        ],
+    );
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-m", "initial"]);
+
+    f.tool(
+        "conan",
+        r#"
+echo "$1" >> "$CALLS"
+case "$1" in
+profile) echo '["default"]';;
+remote) echo '[]';;
+build) mkdir -p build; echo artifact > build/artifact;;
+esac"#,
+    );
+    f.tool("python3", r#"printf '{"records":[],"installed":null}\n'"#);
+    fs::create_dir(f.root.join("conan-home/p")).unwrap();
+    assert_executed(f.run(&[]));
+    assert_hit(&f, &[], false);
+    git(
+        &source.join("vendor"),
+        &["commit", "--allow-empty", "-m", "new submodule revision"],
+    );
+    assert_executed(f.run(&[]));
+    assert_hit(&f, &[], false);
+    git(
+        &source,
+        &["commit", "--allow-empty", "-m", "new source revision"],
+    );
+    assert_executed(f.run(&[]));
+    assert_hit(&f, &[], false);
+}
+
+#[test]
 fn conan_dangling_optional_source_link_is_tracked() {
     use std::os::unix::fs::symlink;
 
