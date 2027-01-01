@@ -33,8 +33,8 @@ fn cache_api_remains_available_at_both_paths() {
         build_wrapper::cache::invalidate;
     let _: fn(&std::path::Path) -> Result<(), Box<dyn std::error::Error>> =
         build_wrapper::bs::cache::invalidate;
-    let _: fn(&std::path::Path, build_wrapper::BuildSystem, &std::path::Path)
-        -> Result<(), Box<dyn std::error::Error>> = build_wrapper::cache::invalidate_target;
-    let _: fn(&std::path::Path, build_wrapper::BuildSystem, &std::path::Path)
-        -> Result<(), Box<dyn std::error::Error>> = build_wrapper::bs::cache::invalidate_target;
+    type InvalidateTarget = fn(&std::path::Path, build_wrapper::BuildSystem, &std::path::Path)
+        -> Result<(), Box<dyn std::error::Error>>;
+    let _: InvalidateTarget = build_wrapper::cache::invalidate_target;
+    let _: InvalidateTarget = build_wrapper::bs::cache::invalidate_target;
 }

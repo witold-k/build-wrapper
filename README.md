@@ -236,14 +236,13 @@ diagnostics and never executes a compiler or build tool.
 Build-wrapper owns only execution, capture policy (including Cargo JSON
 format selection), association of the returned diagnostic with its build
 stage, and reporting. The public Rust diagnostic fields, nested types and
-flat JSON schema (including `stage`) are preserved. No new dependency or
-additional subprocess is needed for parsing. C/C++ and
+flat JSON schema (including `stage`) are preserved. The resolver is pinned with `default-features = false` so its optional Cargo and Maven project discovery dependencies are not compiled. No additional subprocess is needed for parsing. C/C++ and
 Java share one lazily discovered source inventory per captured stage; Cargo
 retains its own inventory when its reported crate roots or stream evidence
 differ, so unrelated paths cannot change existing resolution results.
 No inventory is discovered for quiet stages with no recognized diagnostics.
 Include stacks and related notes are scoped to contiguous compiler context;
-unrelated output cannot carry a stale include stack into another error.
+unrelated output cannot carry a stale include stack or Java symbol detail into another error. Java diagnostic records are deduplicated after context and caret collection, and symbol and import queries share parsed declaration facts.
 The environment adapters identify the underlying command for Cargo JSON
 capture without changing the configured command or validation fingerprint.
 
@@ -1388,39 +1387,26 @@ adapters small and using native commands is an explicit design decision,
 not an incomplete attempt to implement these systems. Native commands are
 passed as executable plus argument vectors.
 
-```text
-CLI / recursive discovery                      cli/mod.rs, cli/recursive.rs
-          |
-          +--> Git / VC update or latest       cli/vc/vc_system.rs, cli/vc/git_latest.rs
-          |    (host executable, before discovery)
-          v
-Build-system dispatch + target resolution     bs/build_system.rs, bs/backends/mod.rs
-          |
-          v
-Shared single/recursive build preparation      cli/plan.rs
-          |                                    bs/environment/, bs/command.rs
-          |
-          +--> validation receipt lookup       bs/cache/mod.rs, bs/cache/receipt.rs
-          |          | hit
-          |          +------> UpToDate report
-          | miss / --force
-          v
-BltRunner: shared stage definition for execution and receipt validation
-          |    profile / prepare / setup / build / lint / test / install
-          |                                    bs/blt.rs
-          v
-Native subprocess                             process.rs
-          |
-          v
-Structured stage report                       result.rs
-          |
-          +--> successful stable receipt       bs/cache/receipt.rs
-          +--> live/JSON reporting & clipboard cli/mod.rs, cli/mux/clipboard.rs, cli/mux/mux_system.rs
-
-Explicit CLI maintenance operations:
-    --clean       bs/clean.rs (backend and guarded output removal)
-    --mrproper    bs/clean.rs + cli/vc/git_mrproper.rs (Git source/submodule cleanup)
+```mermaid
+flowchart TD
+    CLI["CLI / single or recursive"] --> PLAN["Shared build preparation"]
+    CLI --> VC["CLI-only VC / mux"]
+    PLAN --> BACKENDS["Native command profiles"]
+    PLAN --> ENV["Native / Pixi / Docker / Podman"]
+    PLAN --> CACHE{"Validation receipt policy"}
+    CACHE -->|Hit| REPORT["Stage / JSON report"]
+    CACHE -->|Miss / refresh / bypass| RUNNER["BltRunner"]
+    RUNNER --> PROCESS["Subprocess / native build tool"]
+    ENV --> PROCESS
+    PROCESS --> RESOLVER["Captured output → symbol_to_source_resolver"]
+    RESOLVER --> REPORT
+    RUNNER --> REPORT
+    REPORT -->|Eligible stable success| SAVE["Save validation receipt"]
 ```
+
+See [Architecture and execution contract](docs/architecture.md) for the
+component boundaries, cache lifecycle, diagnostic flow and compatibility
+rules.
 
 | Module | Responsibility |
 | --- | --- |
@@ -1455,7 +1441,7 @@ Direct library use of `BltRunner` deliberately stays independent of persistent
 CLI state, so aiagents and other API consumers decide whether to reuse results.
 Single-project and recursive CLI builds use the same preparation implementation,
 while retaining their respective option restrictions, native profile resolution
-and reporting order. The runner and validation receipts share the ordered
+and reporting order. The typed cache policy distinguishes reuse, refresh and disabled receipts; `--no-cache` takes precedence over `--force`. The runner and validation receipts share the ordered
 stage inventory rather than maintaining independent stage lists. Native
 preparation and standalone test selection belong to the backend, not the
 CLI orchestration. Build and maintenance use the shared target-selection

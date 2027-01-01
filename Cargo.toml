@@ -13,4 +13,4 @@ serde_json = "1.0.158"
 toml = "1.2.3"
 sha2 = "0.11.3"
 threadpool = { git = "https://github.com/witold-k/threadpool", rev = "61f8eedb60845c655bbd72ca346d6b5781698957" }
-symbol_to_source_resolver = { git = "https://github.com/witold-k/symbol_to_source_resolver", rev = "b71bf7305877ff7d8bbd02f054aac2381af4962b" }
+symbol_to_source_resolver = { git = "https://github.com/witold-k/symbol_to_source_resolver", rev = "32d5b2cd7d18a64c66635dbd3316b6d75e6ad983", default-features = false }

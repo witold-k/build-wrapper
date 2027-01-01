@@ -1855,3 +1855,19 @@ fn recursive_no_cache_remains_uncached() {
     }
     assert!(!f.calls().is_empty());
 }
+
+#[test]
+fn standalone_test_with_disabled_policy_leaves_existing_receipt_unchanged() {
+    let f = Fixture::new();
+    f.file("pom.xml", "<project/>");
+    f.tool("mvn", r#"echo "$1" >> "$CALLS"; mkdir -p target; echo artifact > target/artifact"#);
+    assert_executed(f.run(&[]));
+    let receipt = f.receipt();
+    let before = fs::read(&receipt).unwrap();
+    let calls = f.calls();
+    let report = f.run(&["--test", "--force", "--no-cache"]);
+    assert_eq!(report.stages.len(), 1);
+    assert_eq!(report.stages[0].stage, Stage::Test);
+    assert_eq!(f.calls(), format!("{calls}test\n"));
+    assert_eq!(fs::read(receipt).unwrap(), before);
+}

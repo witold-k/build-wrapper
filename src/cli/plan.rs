@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Witold Kaminski
 
 use super::args::Options;
-use super::cache_control::{invalidate_cache, invalidate_selected_cache};
+use super::cache_control::{CachePolicy, CacheTarget, ValidationPlan, invalidate_cache, invalidate_for_environment};
 use super::progress;
 use super::report::print_build_system;
 use crate::bs::backends::conan::conan_bootstrap;
@@ -13,15 +13,14 @@ use crate::{
     SetupMode,
 };
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// The selected environment and fully configured runner, before build execution.
 pub(super) struct BuildPlan {
     pub(super) runner: BltRunner,
     pub(super) system: Option<BuildSystem>,
-    pub(super) target: Option<PathBuf>,
+    pub(super) validation: Option<ValidationPlan>,
     pub(super) environment: ExecutionEnvironment,
-    pub(super) force_after_relocation: bool,
 }
 
 pub(super) fn prepare_build(options: &Options) -> Result<BuildPlan, String> {
@@ -62,12 +61,7 @@ fn prepare_project(
         print_build_system(Some(system), &environment);
     }
     if configure_only || (command_file.is_some() && !options.test_only) {
-        if environment.is_container() {
-            crate::cache::invalidate(project)
-                .map_err(|err| format!("cannot invalidate validation cache: {err}"))?;
-        } else {
-            invalidate_cache(project);
-        }
+        invalidate_for_environment(project, None, &environment)?;
     }
     if !options.test_only
         && command_file.is_some()
@@ -77,12 +71,7 @@ fn prepare_project(
             .or_else(|| BuildSystem::detect(project))
         && let Ok(selected) = select_target(project, system, target.clone(), isolated, &environment)
     {
-        if environment.is_container() {
-            crate::cache::invalidate_target(project, system, &selected)
-                .map_err(|err| format!("cannot invalidate selected validation receipt: {err}"))?;
-        } else {
-            invalidate_selected_cache(project, system, &selected);
-        }
+        invalidate_for_environment(project, Some((system, &selected)), &environment)?;
     }
     let mut setup_marker = None;
     let mut detected_system = None;
@@ -112,16 +101,15 @@ fn prepare_project(
         if environment.is_container() && !options.test_only {
             // Container-local state is not represented by host validation receipts.
             // Remove an old receipt before any mutating preparation or command.
-            crate::cache::invalidate_target(project, system, &target)
-                .map_err(|err| format!("cannot invalidate selected validation receipt: {err}"))?;
+            invalidate_for_environment(project, Some((system, &target)), &environment)?;
         }
         if !environment.is_container() && !options.test_only {
             relocated |= recover_meson_build(project, system, &target, configure_only, setup_mode)?;
         }
-        if !environment.is_container() && (configure_only || relocated || (options.no_cache && !options.test_only)) {
-            invalidate_selected_cache(project, system, &target);
+        if !environment.is_container() && (configure_only || relocated || (options.cache_policy == CachePolicy::Disabled && !options.test_only)) {
+            invalidate_for_environment(project, Some((system, &target)), &environment)?;
         }
-        cache_target = Some(target.clone());
+        cache_target = Some(CacheTarget { system, path: target.clone() });
         if !recursive {
             setup_marker = system.setup_marker(project, &target);
         }
@@ -154,25 +142,20 @@ fn prepare_project(
     // Preserve the established probe order: recursive preparation wraps its
     // commands before running Conan bootstrap; single-project preparation
     // runs bootstrap before wrapping build and preparation commands.
-    let commands = if recursive {
-        prepare_command = prepare_command
-            .map(|cmd| environment.wrap_command(cmd))
-            .transpose()?;
-        let commands = environment.wrap(commands)?;
+    if !recursive && needs_bootstrap {
+        bootstrap = Some(conan_bootstrap(project, &environment)?);
+    }
+    if recursive {
+        prepare_command = prepare_command.map(|cmd| environment.wrap_command(cmd)).transpose()?;
+    }
+    let commands = environment.wrap(commands)?;
+    if recursive {
         if needs_bootstrap {
             bootstrap = Some(conan_bootstrap(project, &environment)?);
         }
-        commands
     } else {
-        if needs_bootstrap {
-            bootstrap = Some(conan_bootstrap(project, &environment)?);
-        }
-        let commands = environment.wrap(commands)?;
-        prepare_command = prepare_command
-            .map(|cmd| environment.wrap_command(cmd))
-            .transpose()?;
-        commands
-    };
+        prepare_command = prepare_command.map(|cmd| environment.wrap_command(cmd)).transpose()?;
+    }
     let mut runner = BltRunner::new(project, commands);
     runner.prepare = prepare_command;
     runner.configure_only = configure_only;
@@ -183,16 +166,15 @@ fn prepare_project(
     }
     runner.setup_mode = setup_mode;
     runner.setup_marker = if let (Some(system), Some(target)) = (discovered, &cache_target) {
-        system.setup_marker(project, target)
+        system.setup_marker(project, &target.path)
     } else {
         setup_marker
     };
     Ok(BuildPlan {
         runner,
         system: detected_system,
-        target: cache_target,
+        validation: options.cache_policy.validation(cache_target, relocated, &environment, configure_only),
         environment,
-        force_after_relocation: relocated,
     })
 }
 
@@ -208,9 +190,8 @@ fn test_plan(
     Ok(BuildPlan {
         runner: BltRunner::new(project, environment.wrap(commands)?),
         system: Some(system),
-        target: None,
+        validation: None,
         environment,
-        force_after_relocation: false,
     })
 }
 

@@ -214,8 +214,7 @@ pub(super) struct Options {
     pub(super) test_only: bool,
     pub(super) configure_only: bool,
     pub(super) install: bool,
-    pub(super) force: bool,
-    pub(super) no_cache: bool,
+    pub(super) cache_policy: super::cache_control::CachePolicy,
     pub(super) clean: bool,
     pub(super) mrproper: bool,
     pub(super) output_mode: OutputMode,
@@ -489,8 +488,7 @@ impl Options {
             test_only,
             configure_only,
             install,
-            force,
-            no_cache,
+            cache_policy: super::cache_control::CachePolicy::from_flags(force, no_cache),
             clean,
             mrproper,
             output_mode,
@@ -611,7 +609,7 @@ mod tests {
         let options = parse(&["--setup", "always", "--recursive", "--target", "output"])
             .unwrap()
             .unwrap();
-        assert!(options.force);
+        assert_eq!(options.cache_policy, super::super::cache_control::CachePolicy::Refresh);
         assert!(options.validate_recursive().is_err());
     }
 }

@@ -441,3 +441,40 @@ fn legacy_cpp_source_excerpt_does_not_detach_related_note() {
     assert_eq!(diagnostics[0].children.len(), 1);
     assert_eq!(diagnostics[0].backtrace[0].kind, Kind::TemplateInstantiation);
 }
+
+#[test]
+fn cli_java_notes_and_candidates_survive_shared_resolver_enrichment() {
+    let f = Fixture::new();
+    f.file("demo/Main.java", "package demo; import demo.A; class Main {}");
+    f.file("demo/A.java", "package /* valid comment */ demo; class A {}");
+    f.file("demo/B.java", "package demo; class B {}");
+    f.file("compiler-output.txt", "demo/Main.java:3: error: cannot find symbol\n  symbol: class demo.A\n[INFO] unrelated output\n  symbol: class Stale\ndemo/Main.java:3: error: cannot find symbol\n  symbol: class demo.B\n");
+    let report = f.run_cli(CommandSpec::new("sh").args(["-c", "cat compiler-output.txt >&2; exit 1"]));
+    let diagnostics = &report.first_failure().unwrap().diagnostics;
+    assert_eq!(diagnostics.len(), 2);
+    assert_eq!(diagnostics[0].symbols.len(), 1);
+    assert_eq!(diagnostics[0].symbols[0].candidate_files, vec![f.0.join("demo/A.java")]);
+    assert_eq!(diagnostics[1].symbols[0].candidate_files, vec![f.0.join("demo/B.java")]);
+    assert_eq!(diagnostics[0].dependencies.direct, vec![f.0.join("demo/A.java")]);
+}
+
+#[test]
+fn cli_rust_recursive_module_returns_diagnostic_instead_of_abort() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.file("src/lib.rs", r#"#[path="lib.rs"] mod looping; pub struct Example;"#);
+    let message = serde_json::json!({
+        "reason":"compiler-message",
+        "message":{"level":"error","message":"cannot find type `Example` in this scope",
+            "code":{"code":"E0412"},"spans":[{"file_name":"src/lib.rs","line_start":1,
+            "column_start":1,"line_end":1,"column_end":7,"is_primary":true}]},
+        "target":{"name":"example","src_path":f.0.join("src/lib.rs")}
+    });
+    f.file("compiler-output.txt", &message.to_string());
+    f.file("cargo", "#!/bin/sh\ncat compiler-output.txt\nexit 1\n");
+    fs::set_permissions(f.0.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+    let report = f.run_cli(CommandSpec::new(f.0.join("cargo").to_str().unwrap()).args(["check"]));
+    let diagnostics = &report.first_failure().unwrap().diagnostics;
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].symbols[0].candidate_files, vec![f.0.join("src/lib.rs")]);
+}

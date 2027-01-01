@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Witold Kaminski
 
 use super::args::Options;
-use super::cache_control::invalidate_selected_cache;
+use super::cache_control::{CachePolicy, invalidate_selected_cache};
 use super::plan::BuildPlan;
 use super::progress;
 use super::report::{print_json, print_stage_result};
@@ -35,23 +35,20 @@ pub(super) fn execute(plan: &BuildPlan, options: &Options) -> Result<RunReport, 
         });
     }
     if options.debug {
-        if options.no_cache {
+        if options.cache_policy == CachePolicy::Disabled {
             progress::emit(format_args!("Cache bypassed: --no-cache"));
         } else if plan.environment.is_container() {
             progress::emit(format_args!("Cache bypassed: container environment"));
         }
     }
-    if !options.no_cache && !plan.environment.is_container()
-        && !runner.configure_only
-        && let (Some(system), Some(target)) = (plan.system, plan.target.as_deref())
-    {
+    if let Some(validation) = &plan.validation {
         run_cached_pipeline(
             runner,
-            system,
-            target,
+            validation.target.system,
+            &validation.target.path,
             &plan.environment,
             mode,
-            options.force || plan.force_after_relocation,
+            validation.refresh,
             options.debug,
         )
     } else {
@@ -75,15 +72,11 @@ pub(super) fn run_configure(runner: &BltRunner, output_mode: OutputMode) -> Resu
             project.display()
         )
     };
-    if !json {
-        let output = crate::process::execute_with_output(setup, project, output_mode)
-            .map_err(|err| launch_error(&err))?;
-        return Ok(output.status.success());
-    }
     let result = crate::process::execute_stage_with_output(Stage::Setup, setup, project, output_mode);
     if let Some(error) = &result.error {
         return Err(launch_error(error));
     }
+    if !json { return Ok(result.succeeded()); }
     let mut report = serde_json::json!({
         "command": result.command,
         "exit_code": result.exit_code,
