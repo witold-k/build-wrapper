@@ -13,14 +13,19 @@ mod receipt;
 
 pub use receipt::{invalidate, invalidate_target};
 
-use self::backends::bitbake::bitbake_output;
+pub(crate) use self::backends::bitbake::bitbake_output;
 use self::backends::make::make_ignored_files;
 use self::environment::probe;
 use self::fingerprint::InputDetails;
 use self::outputs::normalize_output;
-use self::receipt::{Receipt, SCHEMA, SAMPLES, atomic_write, load_samples, open_cache, receipt_wrapper, remove_legacy_cache, wrapper_identity};
+use self::receipt::{
+    Receipt, SAMPLES, SCHEMA, atomic_write, load_samples, open_cache, receipt_wrapper,
+    remove_legacy_cache, wrapper_identity,
+};
 use crate::hash::SampleCache;
-use crate::{BltRunner, BuildSystem, ExecutionEnvironment, RunReport, Stage, StageResult, StageStatus};
+use crate::{
+    BltRunner, BuildSystem, ExecutionEnvironment, RunReport, Stage, StageResult, StageStatus,
+};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -77,6 +82,9 @@ impl<'a> ValidationCache<'a> {
         target: &Path,
         environment: &'a ExecutionEnvironment,
     ) -> Fallible<Self> {
+        if environment.is_container() {
+            return Err("validation receipts are not supported for container environments".into());
+        }
         let target = if system == BuildSystem::Bitbake {
             bitbake_output(&runner.project_dir)?
         } else {
@@ -93,10 +101,17 @@ impl<'a> ValidationCache<'a> {
         let make_outputs = if system == BuildSystem::Make
             && fs::symlink_metadata(&state).is_ok_and(|meta| meta.is_file())
         {
-            fs::read(&state).ok()
+            fs::read(&state)
+                .ok()
                 .and_then(|bytes| serde_json::from_slice::<Receipt>(&bytes).ok())
                 .filter(|receipt| receipt.schema == SCHEMA)
-                .map(|receipt| receipt.make_outputs.intersection(&make_ignored_before).cloned().collect())
+                .map(|receipt| {
+                    receipt
+                        .make_outputs
+                        .intersection(&make_ignored_before)
+                        .cloned()
+                        .collect()
+                })
                 .unwrap_or_default()
         } else {
             BTreeSet::new()

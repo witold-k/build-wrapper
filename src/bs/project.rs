@@ -12,6 +12,22 @@ pub(crate) fn select_target(
     isolated: bool,
     environment: &ExecutionEnvironment,
 ) -> Result<PathBuf, String> {
+    let target = select_target_inner(project, system, explicit, isolated, environment)?;
+    environment.validate_path(&project.join(&target))?;
+    if environment.is_container() && system == BuildSystem::Bitbake {
+        let output = crate::cache::bitbake_output(project).map_err(|err| err.to_string())?;
+        environment.validate_path(&output)?;
+    }
+    Ok(target)
+}
+
+fn select_target_inner(
+    project: &Path,
+    system: BuildSystem,
+    explicit: Option<PathBuf>,
+    isolated: bool,
+    environment: &ExecutionEnvironment,
+) -> Result<PathBuf, String> {
     if let Some(target) = explicit {
         return Ok(target);
     }

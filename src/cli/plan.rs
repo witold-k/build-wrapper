@@ -45,9 +45,6 @@ fn prepare_project(
     options: &Options,
 ) -> Result<BuildPlan, String> {
     let recursive = discovered.is_some();
-    let environment_mode = options.environment_mode;
-    let pixi_env = &options.pixi_env;
-    let pixi_manifest = &options.pixi_manifest;
     let configure_only = options.configure_only;
     let command_file = &options.command_file;
     let system_name = &options.system_name;
@@ -55,12 +52,7 @@ fn prepare_project(
     let isolated = options.isolated;
     let install = options.install;
     let mut setup_mode = options.setup_mode;
-    let environment = resolve_environment(
-        project,
-        environment_mode,
-        pixi_env.as_deref(),
-        pixi_manifest.as_deref(),
-    )?;
+    let environment = resolve_environment(project, options)?;
     // Must run before target selection (Cargo metadata), cache probes or
     // Conan ProfileCheck, all of which may invoke Pixi.
     let mut relocated = recover_environment(project, &environment)?;
@@ -70,16 +62,27 @@ fn prepare_project(
         print_build_system(Some(system), &environment);
     }
     if configure_only || (command_file.is_some() && !options.test_only) {
-        invalidate_cache(project);
+        if environment.is_container() {
+            crate::cache::invalidate(project)
+                .map_err(|err| format!("cannot invalidate validation cache: {err}"))?;
+        } else {
+            invalidate_cache(project);
+        }
     }
-    if !options.test_only && command_file.is_some()
+    if !options.test_only
+        && command_file.is_some()
         && let Some(system) = system_name
             .as_deref()
             .and_then(BuildSystem::parse)
             .or_else(|| BuildSystem::detect(project))
         && let Ok(selected) = select_target(project, system, target.clone(), isolated, &environment)
     {
-        invalidate_selected_cache(project, system, &selected);
+        if environment.is_container() {
+            crate::cache::invalidate_target(project, system, &selected)
+                .map_err(|err| format!("cannot invalidate selected validation receipt: {err}"))?;
+        } else {
+            invalidate_selected_cache(project, system, &selected);
+        }
     }
     let mut setup_marker = None;
     let mut detected_system = None;
@@ -120,14 +123,22 @@ fn prepare_project(
         let mut target = select_target(project, system, target, isolated, &environment)?;
         if release_target {
             target = target.join("install-release");
+            environment.validate_path(&project.join(&target))?;
         }
-        if !options.test_only
+        if environment.is_container() && !options.test_only {
+            // Container-local state is not represented by host validation receipts.
+            // Remove an old receipt before any mutating preparation or command.
+            crate::cache::invalidate_target(project, system, &target)
+                .map_err(|err| format!("cannot invalidate selected validation receipt: {err}"))?;
+        }
+        if !environment.is_container()
+            && !options.test_only
             && (!configure_only || system == BuildSystem::Meson)
             && (system != BuildSystem::Meson || setup_mode != SetupMode::Never)
         {
             relocated |= recover_meson_build(project, system, &target)?;
         }
-        if configure_only || relocated {
+        if !environment.is_container() && (configure_only || relocated) {
             invalidate_selected_cache(project, system, &target);
         }
         cache_target = Some(target.clone());
@@ -284,11 +295,26 @@ fn test_plan(
 
 pub(super) fn resolve_environment(
     project: &Path,
-    mode: EnvironmentMode,
-    name: Option<&str>,
-    manifest: Option<&Path>,
+    options: &Options,
 ) -> Result<ExecutionEnvironment, String> {
-    if let Some(manifest) = manifest {
+    let mode = options.environment_mode;
+    let name = options.pixi_env.as_deref();
+    if let Some(engine) = mode.container_engine() {
+        if let Some(image) = options.image.as_deref() {
+            return ExecutionEnvironment::start_container(project, engine, image, &options.image_args);
+        }
+        let container = options
+            .container
+            .as_deref()
+            .ok_or("missing --container NAME")?;
+        return ExecutionEnvironment::connect_container(
+            project,
+            engine,
+            container,
+            options.map_source,
+        );
+    }
+    if let Some(manifest) = options.pixi_manifest.as_deref() {
         if mode == EnvironmentMode::Native {
             return Err("--pixi-manifest conflicts with --environment native".into());
         }

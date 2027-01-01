@@ -23,7 +23,9 @@ pub use cli::{mux, vc};
 pub use blt::{BltRunner, BuildError, SetupMode};
 pub use build_system::{BuildConfig, BuildSystem};
 pub use command::{BuildCommands, CommandSpec, MesonTarget};
-pub use environment::{EnvironmentMode, ExecutionEnvironment};
+pub use environment::{
+    ContainerEngine, ContainerEnvironment, EnvironmentMode, ExecutionEnvironment,
+};
 pub use mux_system::MuxSystem;
 pub use result::{RunReport, Stage, StageResult, StageStatus};
 pub use vc_system::VcSystem;

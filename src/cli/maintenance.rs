@@ -26,9 +26,6 @@ pub(super) fn update_project(options: &Options) -> Result<UpdateOutcome, String>
     let output_mode = options.output_mode;
     let system_name = &options.system_name;
     let vc_system_name = &options.vc_system_name;
-    let environment_mode = options.environment_mode;
-    let pixi_env = &options.pixi_env;
-    let pixi_manifest = &options.pixi_manifest;
     let target = &options.target;
     let isolated = options.isolated;
     let install = options.install;
@@ -60,16 +57,12 @@ pub(super) fn update_project(options: &Options) -> Result<UpdateOutcome, String>
     }
     if !result.succeeded() {
         invalidate_cache(project);
-        if let Some(system) = system_name
+        if options.image.is_none()
+            && let Some(system) = system_name
             .as_deref()
             .and_then(BuildSystem::parse)
             .or_else(|| BuildSystem::detect(project))
-            && let Ok(environment) = resolve_environment(
-                project,
-                environment_mode,
-                pixi_env.as_deref(),
-                pixi_manifest.as_deref(),
-            )
+            && let Ok(environment) = resolve_environment(project, options)
             && let Ok(mut selected) =
                 select_target(project, system, target.clone(), isolated, &environment)
         {
@@ -114,9 +107,6 @@ pub(super) fn clean_project(options: &Options) -> Result<bool, String> {
     let target = options.target.clone();
     let isolated = options.isolated;
     let build_targets = &options.build_targets;
-    let environment_mode = options.environment_mode;
-    let pixi_env = &options.pixi_env;
-    let pixi_manifest = &options.pixi_manifest;
     let output_mode = options.output_mode;
     let json = options.json();
     invalidate_cache(project);
@@ -172,12 +162,7 @@ pub(super) fn clean_project(options: &Options) -> Result<bool, String> {
         if mrproper && system == BuildSystem::Bitbake && build_targets.is_empty() {
             return Ok(None);
         }
-        let environment = resolve_environment(
-            project,
-            environment_mode,
-            pixi_env.as_deref(),
-            pixi_manifest.as_deref(),
-        )?;
+        let environment = resolve_environment(project, options)?;
         recover_environment(project, &environment)?;
         let target = select_target(project, system, target, isolated, &environment)?;
         if !json {
@@ -193,8 +178,12 @@ pub(super) fn clean_project(options: &Options) -> Result<bool, String> {
             &environment,
             output_mode,
             |event| match event {
-                crate::clean::CleanProgress::Running => progress::emit(format_args!("Clean: Running")),
-                crate::clean::CleanProgress::Removed(path) => eprintln!("Cleaned output directory: {}", path.display()),
+                crate::clean::CleanProgress::Running => {
+                    progress::emit(format_args!("Clean: Running"))
+                }
+                crate::clean::CleanProgress::Removed(path) => {
+                    eprintln!("Cleaned output directory: {}", path.display())
+                }
             },
         )
         .map(Some)

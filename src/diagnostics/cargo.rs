@@ -2,16 +2,20 @@
 // Copyright (c) 2026 Witold Kaminski
 
 use super::{Diagnostic, DiagnosticLanguage, DiagnosticLocation, DiagnosticNote, DiagnosticSymbol};
-use symbol_to_source_resolver::source_inventory::{SourceInventory, resolve_cargo_path, resolve_cargo_target};
-use std::collections::BTreeSet;
-use symbol_to_source_resolver::cargo_rust::RustSourceRoot;
 use crate::{CommandSpec, Stage};
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use symbol_to_source_resolver::cargo_rust::RustSourceRoot;
+use symbol_to_source_resolver::source_inventory::{
+    SourceInventory, resolve_cargo_path, resolve_cargo_target,
+};
 
 fn is_cargo(program: &str) -> bool {
     matches!(
-        Path::new(program).file_name().and_then(|name| name.to_str()),
+        Path::new(program)
+            .file_name()
+            .and_then(|name| name.to_str()),
         Some("cargo" | "cargo.exe")
     )
 }
@@ -33,6 +37,21 @@ pub(crate) fn json_command(command: &CommandSpec) -> Option<CommandSpec> {
             return None;
         }
         separator + 2
+    } else if matches!(
+        Path::new(&command.program)
+            .file_name()
+            .and_then(|name| name.to_str()),
+        Some("docker" | "podman")
+    ) && args.first().is_some_and(|arg| arg == "exec")
+        && args.get(1).is_some_and(|arg| arg == "--interactive")
+        && args.get(2).is_some_and(|arg| arg == "--workdir")
+    {
+        let separator = args.iter().position(|arg| arg == "--")?;
+        // exec options, separator, pinned container ID, native executable/args
+        if !is_cargo(args.get(separator + 2)?) {
+            return None;
+        }
+        separator + 3
     } else {
         return None;
     };

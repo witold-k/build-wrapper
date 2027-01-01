@@ -9,7 +9,12 @@ pub(super) fn usage() -> &'static str {
     concat!(
         "build-wrapper ",
         env!("CARGO_PKG_VERSION"),
-        " - Build, lint and test projects\n\n",
+        " - Build, lint and test projects\n",
+        "Copyright (c) 2026 ",
+        env!("CARGO_PKG_AUTHORS"),
+        "\nLicense: ",
+        env!("CARGO_PKG_LICENSE"),
+        "\n\n",
         r#"USAGE:
     build-wrapper [OPTIONS]
     build-wrapper -r [DIR] [OPTIONS]
@@ -53,7 +58,22 @@ OPTIONS:
         Override clipboard detection for --cb or --cb-only: tmux, zellij, rmux, psmux.
 
     --environment MODE
-        Execution environment: auto (default), native, or pixi.
+        Execution environment: auto (default), native, pixi, docker, or podman.
+
+    --container NAME
+        Execute in an existing running Docker or Podman container.
+
+    --image IMAGE
+        Create and start a temporary container from an existing local image.
+        Automatically bind the project 1:1 and use the host UID:GID.
+
+    --map-source
+        Require host-identical bind mounts, UID/GID and source ownership/mode.
+        Automatic with --image; verify existing mappings with --container.
+
+    -i,FLAG [VALUE], --i,FLAG [VALUE]
+        Forward a short/long container creation option (requires --image).
+        Example: -i,v /tmp:/tmp --i,env HOME=/tmp
 
     --pixi-env NAME
         Select a named Pixi environment; requires a Pixi manifest.
@@ -126,7 +146,7 @@ OPTIONS:
         Recursive mode emits one aggregate report.
 
 RECURSIVE MODE:
-    Supports --test, --isolated, --force, --setup, --no-setup, --environment, --pixi-env, --debug and --json.
+    Supports --test, --isolated, --force, --setup, --no-setup, --environment, --pixi-env, --container, --image, --map-source, --i,FLAG, --debug and --json.
     Single-project overrides and --configure are not supported.
     Skips .products, .git, .lake, .pixi, target, build, node_modules,
     .build-wrapper-cache and directory symlinks.
@@ -180,6 +200,10 @@ pub(super) struct Options {
     pub(super) environment_mode: EnvironmentMode,
     pub(super) pixi_env: Option<String>,
     pub(super) pixi_manifest: Option<PathBuf>,
+    pub(super) container: Option<String>,
+    pub(super) image: Option<String>,
+    pub(super) image_args: Vec<String>,
+    pub(super) map_source: bool,
     pub(super) config_args: Vec<String>,
     pub(super) build_targets: Vec<String>,
     pub(super) test_task: Option<String>,
@@ -212,6 +236,10 @@ impl Options {
         let mut environment_mode = EnvironmentMode::Auto;
         let mut pixi_env = None;
         let mut pixi_manifest: Option<PathBuf> = None;
+        let mut container = None;
+        let mut image = None;
+        let mut image_args = Vec::new();
+        let mut map_source = false;
         let mut config_args = Vec::new();
         let mut build_targets = Vec::new();
         let mut test_task = None;
@@ -288,9 +316,42 @@ impl Options {
                         "auto" => EnvironmentMode::Auto,
                         "native" => EnvironmentMode::Native,
                         "pixi" => EnvironmentMode::Pixi,
+                        "docker" => EnvironmentMode::Docker,
+                        "podman" => EnvironmentMode::Podman,
                         value => return Err(format!("invalid environment mode: {value}")),
                     }
                 }
+                "--container" => container = Some(take_value(&mut args, &arg)?),
+                "--image" => image = Some(take_value(&mut args, &arg)?),
+                flag if flag.starts_with("-i,") || flag.starts_with("--i,") => {
+                    let (prefix, raw) = if let Some(raw) = flag.strip_prefix("--i,") {
+                        ("--", raw)
+                    } else {
+                        ("-", flag.strip_prefix("-i,").unwrap())
+                    };
+                    let (name, inline) = raw.split_once('=').map_or((raw, None), |(n, v)| (n, Some(v)));
+                    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        || name.starts_with('-') || (prefix == "-" && name.len() != 1)
+                    {
+                        return Err(format!("invalid container option: {flag}"));
+                    }
+                    let native = format!("{prefix}{name}");
+                    if crate::bs::environment::container::managed_option(&native) {
+                        return Err(format!("container option {native} is managed by build-wrapper"));
+                    }
+                    let value = inline.map(str::to_owned).or_else(|| {
+                        if args.peek().is_some_and(|s| !s.starts_with('-')) {
+                            args.next()
+                        } else {
+                            None
+                        }
+                    });
+                    image_args.push(match value {
+                        Some(value) => format!("{native}={value}"),
+                        None => native,
+                    });
+                }
+                "--map-source" => map_source = true,
                 "--pixi-env" => pixi_env = Some(take_value(&mut args, &arg)?),
                 "--pixi-manifest" => {
                     pixi_manifest = Some(PathBuf::from(take_value(&mut args, &arg)?))
@@ -368,6 +429,21 @@ impl Options {
         {
             return Err("--pixi-env and --pixi-manifest conflict with --environment native".into());
         }
+        if environment_mode.container_engine().is_some() {
+            if container.is_some() == image.is_some() {
+                return Err("--environment docker/podman requires exactly one of --container NAME or --image IMAGE".into());
+            }
+            if image.is_none() && !image_args.is_empty() {
+                return Err("container creation options require --image".into());
+            }
+            if pixi_env.is_some() || pixi_manifest.is_some() {
+                return Err("Pixi options conflict with container environments".into());
+            }
+        } else if container.is_some() || image.is_some() || map_source || !image_args.is_empty() {
+            return Err(
+                "--container, --image, --map-source and container creation options require --environment docker or podman".into(),
+            );
+        }
         if latest
             && (update.is_some()
                 || configure_only
@@ -396,6 +472,10 @@ impl Options {
             environment_mode,
             pixi_env,
             pixi_manifest,
+            container,
+            image,
+            image_args,
+            map_source,
             config_args,
             build_targets,
             test_task,
@@ -427,7 +507,7 @@ impl Options {
             || !self.build_targets.is_empty()
             || self.test_task.is_some()
         {
-            return Err("--recursive supports automatic detection, --test, --isolated, --force, --setup, --environment, --pixi-env, --erroronly and --json only".to_owned());
+            return Err("--recursive supports automatic detection, --test, --isolated, --force, --setup, --environment, --pixi-env, --container, --image, --map-source, --i,FLAG, --erroronly and --json only".to_owned());
         }
         Ok(())
     }

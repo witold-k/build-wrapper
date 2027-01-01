@@ -50,6 +50,9 @@ pub(super) type Env = BTreeMap<String, String>;
 
 pub(super) fn effective_env(environment: &ExecutionEnvironment, project: &Path) -> Fallible<Env> {
     match environment {
+        ExecutionEnvironment::Container(_) => {
+            Err("container environment cannot be fingerprinted on the host".into())
+        }
         ExecutionEnvironment::Native => env::vars_os()
             .map(|(key, value)| {
                 Ok((

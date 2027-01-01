@@ -7,7 +7,7 @@ use super::super::Fallible;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub(in crate::bs::cache) fn bitbake_output(project: &Path) -> Fallible<PathBuf> {
+pub(crate) fn bitbake_output(project: &Path) -> Fallible<PathBuf> {
     for name in ["conf/local.conf", "conf/bitbake.conf"] {
         let path = project.join(name);
         if !path.is_file() {

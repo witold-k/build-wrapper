@@ -18,20 +18,27 @@ pub(super) fn execute(plan: &BuildPlan, options: &Options) -> Result<RunReport, 
             "--test requires a test command; use --commands or specify a BitBake --test-task",
         )?;
         if !runner.command_enabled(test)? {
-            return Err("--test found no enabled tests; check the configured build directory".into());
+            return Err(
+                "--test found no enabled tests; check the configured build directory".into(),
+            );
         }
         if mode.is_live() {
             progress::emit(format_args!("Test: Running"));
         }
-        let result = crate::process::execute_stage_with_output(
-            Stage::Test, test, &runner.project_dir, mode,
-        );
+        let result =
+            crate::process::execute_stage_with_output(Stage::Test, test, &runner.project_dir, mode);
         if mode.is_live() {
             print_stage_result(&result, &runner.project_dir);
         }
-        return Ok(RunReport { stages: vec![result] });
+        return Ok(RunReport {
+            stages: vec![result],
+        });
     }
-    if !runner.configure_only
+    if plan.environment.is_container() && options.debug {
+        progress::emit(format_args!("Cache bypassed: container environment"));
+    }
+    if !plan.environment.is_container()
+        && !runner.configure_only
         && let (Some(system), Some(target)) = (plan.system, plan.target.as_deref())
     {
         run_cached_pipeline(

@@ -240,12 +240,20 @@ pub fn clean_with_output(
     mode: OutputMode,
 ) -> Result<StageResult, String> {
     crate::progress::init();
-    clean_with_observer(system, project, target, recipes, environment, mode, |event| {
-        match event {
+    clean_with_observer(
+        system,
+        project,
+        target,
+        recipes,
+        environment,
+        mode,
+        |event| match event {
             CleanProgress::Running => crate::progress::emit(format_args!("Clean: Running")),
-            CleanProgress::Removed(path) => eprintln!("Cleaned output directory: {}", path.display()),
-        }
-    })
+            CleanProgress::Removed(path) => {
+                eprintln!("Cleaned output directory: {}", path.display())
+            }
+        },
+    )
 }
 
 /// Execute clean with caller-controlled live progress. Captured output and
@@ -263,6 +271,16 @@ pub fn clean_with_observer(
     let project = &project
         .canonicalize()
         .map_err(|err| format!("invalid project directory {}: {err}", project.display()))?;
+    environment.validate_path(project)?;
+    // Before host deletion, confirm the selected tree is actually shared.
+    if environment.is_container() {
+        if system == BuildSystem::Bitbake {
+            let output = crate::cache::bitbake_output(project).map_err(|err| err.to_string())?;
+            environment.validate_path(&output)?;
+        } else {
+            environment.validate_removal(&validate_target(project, target)?)?;
+        }
+    }
     crate::cache::invalidate(project)
         .map_err(|err| format!("cannot invalidate validation cache: {err}"))?;
     let target = if system == BuildSystem::Bitbake {

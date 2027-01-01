@@ -18,6 +18,8 @@ fn help_displays_the_crate_version_without_running_the_pipeline() {
             env!("CARGO_PKG_VERSION"),
             " - Build, lint and test projects"
         )));
+        assert!(stdout.contains("Copyright (c) 2026 Witold Kaminski"));
+        assert!(stdout.contains("License: Apache-2.0"));
         assert!(stdout.contains("USAGE:"));
         assert!(stdout.contains("--install"));
     }
