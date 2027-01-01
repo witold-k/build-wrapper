@@ -1,0 +1,181 @@
+# Compiler diagnostics
+
+[Back to README](../README.md) · [Architecture](architecture.md)
+
+## Structured compiler diagnostics
+
+Captured Cargo build, check, Clippy, test and rustc stages request Cargo's
+native JSON messages in the existing command, including when using Pixi.
+Live output, explicit non-JSON compiler formats and Cargo install (which
+does not support this option) remain unchanged. No additional compiler invocation is performed.
+
+A stage with compiler messages has an additive `diagnostics` array. The
+existing `stdout`, `stderr`, exit status and error fields remain available
+(normal captured Cargo stdout now contains its native JSON events).
+Each diagnostic includes its severity, compiler code, message, absolute
+primary file path, one-based line and column, labeled locations and child
+notes. Unresolved or virtual relative paths have a null `file` and retain
+the compiler's original name in `locations[].reported_file`. Absolute paths
+reported by the compiler may refer to remapped or unavailable source files.
+
+### Unified compiler backtrace
+
+Each diagnostic also exposes an ordered `backtrace` array, independent of
+the language and build backend. The primary error stays in the existing
+`message`, `file`, `line` and `column` fields; `locations`, `children`,
+`dependencies`, `symbols` and `rendered` remain available. For example, a
+C++ diagnostic may contain:
+
+```json
+{
+  "message": "request for member 'missing' in 'x'",
+  "file": "/project/include/inner.hpp",
+  "line": 1,
+  "column": 39,
+  "backtrace": [
+    {
+      "kind": "template_instantiation",
+      "message": "required from here",
+      "file": "/project/main.cpp",
+      "reported_file": "main.cpp",
+      "line": 2,
+      "column": 19
+    }
+  ]
+}
+```
+
+This is compiler-reported context, not a reconstructed call graph. Each frame
+has its own message, resolved filename, original reported filename and
+one-based line/column. Missing or unresolved information is represented by
+`null` (including notes without a source position); a symbol candidate is
+never substituted for a source location. An empty array means no recognized
+backtrace was reported. Older JSON reports without `backtrace` deserialize
+with an empty array.
+
+| Frame kind | Evidence |
+| --- | --- |
+| `macro_expansion` | Rust macro invocation spans, GCC/Clang expansion notes |
+| `macro_definition` | Rust macro definition spans, when supplied |
+| `template_instantiation` | GCC instantiation/required-from context and Clang instantiation notes |
+| `include` | GCC/Clang include stack |
+| `related_location` | Compiler-reported secondary locations and located notes |
+| `stack_frame` | Textual Rust compiler panic or Java compiler/annotation-processor stack frames |
+| `compiler_context` | Other compiler context and notes, including exception causes |
+
+Rust expansion frames follow the compiler's nested invocation chain, from
+inner to outer, with definition frames inserted beside the corresponding
+invocations. C/C++ prefix context and subsequent notes retain their
+reported order. Java compiler exceptions and Rust compiler panics with
+recognized stacks are independent diagnostics, not automatically associated
+with a previous unrelated error. Ordinary application/test panics and
+exceptions are not classified as compiler failures. Separate captured
+streams are parsed independently; the wrapper cannot recover ordering across
+streams or context omitted, truncated or interleaved by the build tool.
+Java stack frames often provide only a basename and line number; unresolved
+external/JDK frames keep the reported basename and a null resolved path.
+
+Retrieve only the unified diagnostics with:
+
+```sh
+build-wrapper --force --json --erroronly | jq '[.stages[].diagnostics[]?]'
+```
+
+No extra compiler runs, compiler flags for backtrace generation, source
+analysis, Tree-sitter dependency or runtime dependency are added to obtain
+these frames. The wrapper parses the information already emitted; live
+output and validation-cache behavior are unchanged.
+
+The shared `dependencies` object records scope, direct and transitive paths,
+and completeness. Rust compiler messages do not provide a file dependency
+graph. Existing dep-info records with an absolute, matching crate root may
+provide a flat compilation-unit dependency list; otherwise the scope is
+unavailable. Rust dependency completeness is always false.
+
+Java diagnostics recognize Maven's `file.java:[line,column]` and plain
+javac's `file.java:line: error:` messages on either captured stream,
+including forwarded Meson/Make/other backend output. Symbol and location
+notes are retained. The resolver also follows uniquely resolved explicit Java imports through local
+source files and provides partial direct and transitive paths (`scope: "file"`).
+Wildcard package imports, implicit types, generated and external dependencies
+are not fully captured; missing evidence remains unavailable.
+
+Rust and Java unresolved symbols are resolved in a bounded source inventory
+using the same pinned symbol resolver, without Cargo metadata, cargo-expand,
+Maven queries or compilation. Java includes nonstandard source roots within
+the inventory. Candidate files are syntactic matches, not proof of binding,
+and may be incomplete for generated or external sources.
+
+C/C++ diagnostics use the existing GCC/Clang-style source-located messages
+from either subprocess stream, regardless of the build system (including
+Meson, CMake, Conan, Make, Just, BitBake, Maven native builds, Cargo native
+build scripts, Lake and custom commands). ANSI colors and common build-tool
+prefixes are handled; unresolved or ambiguous source paths remain null.
+An ambiguous C-compatible header uses language `c_or_cpp`. Where the
+compiler is not identifiable from its output or executable, the compiler
+is labeled `gcc_or_clang`. A missing column is null at the diagnostic level
+and zero in the location record.
+
+All compiler-output parsing, severity and message extraction, source-position
+normalization, note association, compiler backtrace assembly, source inventory,
+symbol resolution and dependency analysis live in the existing
+[`symbol_to_source_resolver`](https://github.com/witold-k/symbol_to_source_resolver)
+library. Its `diagnostics::parse` API receives captured stdout/stderr and the
+observed executable, arguments and working directory. It returns stage-free
+diagnostics and never executes a compiler or build tool.
+
+Build-wrapper owns only execution, capture policy (including Cargo JSON
+format selection), association of the returned diagnostic with its build
+stage, and reporting. The public Rust diagnostic fields, nested types and
+flat JSON schema (including `stage`) are preserved. The resolver is pinned with `default-features = false` so its optional Cargo and Maven project discovery dependencies are not compiled. No additional subprocess is needed for parsing. C/C++ and
+Java share one lazily discovered source inventory per captured stage; Cargo
+retains its own inventory when its reported crate roots or stream evidence
+differ, so unrelated paths cannot change existing resolution results.
+No inventory is discovered for quiet stages with no recognized diagnostics.
+Include stacks and related notes are scoped to contiguous compiler context;
+unrelated output cannot carry a stale include stack or Java symbol detail into another error. Java diagnostic records are deduplicated after context and caret collection, and symbol and import queries share parsed declaration facts.
+The environment adapters identify the underlying command for Cargo JSON
+capture without changing the configured command or validation fingerprint.
+
+When diagnostics occur, bounded read-only discovery in the project and
+observed/selected build directories looks for existing Make-style `.d`
+files, Ninja v4 `.ninja_deps` logs and compilation-database working
+directories. Matching dependency records provide absolute paths in
+`dependencies.transitive`, with `scope: "compilation_unit"`, the
+`compilation_unit` source path and the contributing `evidence` files.
+They are flat dependency records, not direct include edges: `direct` is
+empty, and `complete` remains false because records can be stale, omit
+system headers, or originate from an earlier successful build. Conflicting
+records are not combined. A header diagnostic only uses a translation
+unit identified by its include stack, not arbitrary objects that include it.
+No compiler flags, build commands, configuration, or cache receipts are
+changed to obtain diagnostics. Missing records (including first-build
+failures, inaccessible external recipe directories or unsupported
+dependency formats) leave dependency scope unavailable. No additional
+compiler, configure, dependency-generation, or build subprocess is run.
+For compiler messages naming unresolved symbols and GNU-style undefined
+link references, the resolver uses the existing source inventory and observed
+dependency paths. The `symbols` array contains each queried name and absolute
+`candidate_files`. This is bounded, batched, syntactic lookup, not verified
+name binding or overload resolution; candidates never replace the actual
+diagnostic file and never count as dependencies. No compilation database
+is required and no compiler or build subprocess is called by the resolver.
+Live output retains its existing behavior.
+
+### Partial enrichment
+
+A diagnostic includes the optional boolean `enrichment_truncated: true` when
+the resolver reaches a discovery, source-byte, dependency-artifact or Rust
+indexing safety limit. The flag is omitted when false, and older JSON reports
+without it deserialize as false. It refers to the bounded enrichment pass,
+not to the severity or validity of the compiler message. Available candidates
+and compiler-reported locations are retained; missing candidates are not proof
+that a symbol is absent. A false or absent flag is not an exhaustive semantic
+analysis guarantee. The resolver prioritizes source discovery independently
+of generated output discovery and bounds repeated Rust module-alias expansion.
+See the [resolver architecture](https://github.com/witold-k/symbol_to_source_resolver/blob/c61ab8036404c668f298c718a557591943cc8221/docs/architecture.md)
+for exact limits.
+
+The JSON option is applied only to the actual subprocess, never to the
+cached pipeline commands. Cache hits do not execute or replay diagnostics;
+use `--force` or `--no-cache` when fresh diagnostics are required (the native build tool may still reuse its own incremental artifacts).

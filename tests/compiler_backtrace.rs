@@ -478,3 +478,48 @@ fn cli_rust_recursive_module_returns_diagnostic_instead_of_abort() {
     assert_eq!(diagnostics.len(), 1);
     assert_eq!(diagnostics[0].symbols[0].candidate_files, vec![f.0.join("src/lib.rs")]);
 }
+
+#[test]
+fn cli_preserves_partial_rust_module_expansion_results() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.file("src/lib.rs", r#"#[path="m0.rs"] mod first;"#);
+    for i in 0..20 {
+        f.file(&format!("src/m{i}.rs"), &format!("#[path=\"m{0}.rs\"] mod left; #[path=\"m{0}.rs\"] mod right;", i+1));
+    }
+    f.file("src/m20.rs", "pub struct Example;");
+    let message = serde_json::json!({
+        "reason":"compiler-message",
+        "message":{"level":"error","message":"cannot find type `Example` in this scope",
+            "code":{"code":"E0412"},"spans":[{"file_name":"src/lib.rs","line_start":1,
+            "column_start":1,"line_end":1,"column_end":7,"is_primary":true}]},
+        "target":{"name":"example","src_path":f.0.join("src/lib.rs")}
+    });
+    f.file("compiler-output.txt", &message.to_string());
+    f.file("cargo", "#!/bin/sh\ncat compiler-output.txt\nexit 1\n");
+    fs::set_permissions(f.0.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let report = f.run_cli(CommandSpec::new(f.0.join("cargo").to_str().unwrap()).args(["check"]));
+    let diagnostics = &report.first_failure().unwrap().diagnostics;
+    assert_eq!(diagnostics.len(), 1);
+    assert!(diagnostics[0].enrichment_truncated);
+    assert_eq!(diagnostics[0].symbols[0].candidate_files, vec![f.0.join("src/m20.rs")]);
+}
+
+#[test]
+fn cli_preserves_source_candidates_when_build_discovery_is_truncated() {
+    let f = Fixture::new();
+    f.file("src/main.cpp", "");
+    f.file("src/definition.cpp", "void missing() {}");
+    f.file("compiler-output.txt", "src/main.cpp:1:15: error: 'missing' was not declared in this scope\n");
+    fs::create_dir_all(f.0.join("build")).unwrap();
+    for i in 0..16_385 {
+        fs::File::create(f.0.join(format!("build/{i}.tmp"))).unwrap();
+    }
+    let report = f.run_cli(CommandSpec::new("sh").args(["-c", "cat compiler-output.txt >&2; exit 1"]));
+    let diagnostics = &report.first_failure().unwrap().diagnostics;
+    assert_eq!(diagnostics.len(), 1);
+    assert!(diagnostics[0].enrichment_truncated);
+    assert_eq!(diagnostics[0].symbols[0].candidate_files, vec![f.0.join("src/definition.cpp")]);
+    assert_eq!(diagnostics[0].file, Some(f.0.join("src/main.cpp")));
+}
