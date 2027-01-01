@@ -330,12 +330,11 @@ impl Options {
                         ("-", flag.strip_prefix("-i,").unwrap())
                     };
                     let (name, inline) = raw.split_once('=').map_or((raw, None), |(n, v)| (n, Some(v)));
-                    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                        || name.starts_with('-') || (prefix == "-" && name.len() != 1)
-                    {
+                    let native = format!("{prefix}{name}");
+                    if (prefix == "-" && name.starts_with('-'))
+                        || !crate::bs::environment::container::valid_creation_flag(&native) {
                         return Err(format!("invalid container option: {flag}"));
                     }
-                    let native = format!("{prefix}{name}");
                     if crate::bs::environment::container::managed_option(&native) {
                         return Err(format!("container option {native} is managed by build-wrapper"));
                     }

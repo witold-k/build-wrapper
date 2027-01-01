@@ -106,3 +106,21 @@ pub struct Diagnostic {
     pub target: Option<String>,
     pub rendered: Option<String>,
 }
+
+impl Diagnostic {
+    pub(super) fn new(
+        stage: Stage,
+        language: DiagnosticLanguage,
+        compiler: &str,
+        severity: &str,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            stage, language, compiler: compiler.into(), severity: severity.into(), message: message.into(),
+            code: None, file: None, line: None, column: None,
+            locations: Vec::new(), children: Vec::new(), backtrace: Vec::new(),
+            dependencies: Default::default(), symbols: Vec::new(),
+            package_id: None, target: None, rendered: None,
+        }
+    }
+}

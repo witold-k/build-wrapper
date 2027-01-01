@@ -2,11 +2,12 @@
 // Copyright (c) 2026 Witold Kaminski
 
 //! Maven and plain javac diagnostics, independent of the forwarding backend.
-use super::cpp::{clean, unprefix};
+use super::text::{clean, unprefix, RawLocation};
+use super::enrichment::{self, Inventories};
 use symbol_to_source_resolver::source_inventory::SourceInventory;
-use super::{Diagnostic, DiagnosticFrame, DiagnosticFrameKind as Kind, DiagnosticLanguage, DiagnosticLocation, DiagnosticNote, DiagnosticSymbol};
-use crate::{CommandSpec, Stage};
-use std::collections::{BTreeMap, BTreeSet};
+use super::{Diagnostic, DiagnosticFrame, DiagnosticFrameKind as Kind, DiagnosticLanguage, DiagnosticNote, DiagnosticSymbol};
+use crate::Stage;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 fn is_java(path: &Path) -> bool {
@@ -141,24 +142,21 @@ fn compiler_traces(stream: &str, inventory: &SourceInventory, stage: Stage) -> V
         }
         if !compiler || !has_stack { continue; }
         result.push(Diagnostic {
-            stage, language: DiagnosticLanguage::Java, compiler: "javac".into(),
-            severity: "error".into(), code: None, message: header.into(),
-            file: None, line: None, column: None, locations: Vec::new(),
-            children: Vec::new(), backtrace: frames, dependencies: Default::default(),
-            symbols: Vec::new(), package_id: None, target: None, rendered: Some(rendered),
+            backtrace: frames, rendered: Some(rendered),
+            ..Diagnostic::new(stage, DiagnosticLanguage::Java, "javac", "error", header)
         });
     }
     result
 }
 
-pub(crate) fn parse(command: &CommandSpec, cwd: &Path, stage: Stage, stdout: &str, stderr: &str) -> Vec<Diagnostic> {
+pub(super) fn parse(inventories: &Inventories, stage: Stage, stdout: &str, stderr: &str) -> Vec<Diagnostic> {
     if !stdout.lines().chain(stderr.lines()).any(|line| {
         let line = clean(line);
         diagnostic_line(&line).is_some() || compiler_banner(unprefix(&line)) || compiler_stack_line(unprefix(&line))
     }) {
         return Vec::new();
     }
-    let inventory = SourceInventory::discover(cwd, &command.args, stdout, stderr);
+    let inventory = inventories.native();
     let mut result = Vec::<Diagnostic>::new();
     let mut seen = BTreeMap::new();
     for stream in [stdout, stderr] {
@@ -175,17 +173,12 @@ pub(crate) fn parse(command: &CommandSpec, cwd: &Path, stage: Stage, stdout: &st
                 let index = result.len();
                 previous = Some(index);
                 seen.insert(key, index);
+                let diagnostic = Diagnostic::new(stage, DiagnosticLanguage::Java, "javac", raw.severity, raw.message);
                 result.push(Diagnostic {
-                    stage, language: DiagnosticLanguage::Java, compiler: "javac".into(),
-                    severity: raw.severity.into(), code: None, message: raw.message.into(),
                     file: file.clone(), line: Some(raw.line), column: raw.column,
-                    locations: vec![DiagnosticLocation {
-                        file, reported_file: raw.path.into(), line: raw.line, column: raw.column.unwrap_or(0),
-                        line_end: raw.line, column_end: raw.column.unwrap_or(0), primary: true,
-                        label: None, suggested_replacement: None,
-                    }],
-                    children: Vec::new(), backtrace: Vec::new(), dependencies: Default::default(), symbols: Vec::new(),
-                    package_id: None, target: None, rendered: Some(text),
+                    locations: vec![RawLocation { path: raw.path, line: raw.line, column: raw.column }.resolved(file, true)],
+                    rendered: Some(text),
+                    ..diagnostic
                 });
             } else if let Some(index) = previous {
                 let detail = unprefix(&text).trim();
@@ -219,26 +212,15 @@ pub(crate) fn parse(command: &CommandSpec, cwd: &Path, stage: Stage, stdout: &st
         }
     }
     for stream in [stdout, stderr] {
-        for trace in compiler_traces(stream, &inventory, stage) {
+        for trace in compiler_traces(stream, inventory, stage) {
             if !result.iter().any(|d| d.message == trace.message && d.backtrace == trace.backtrace) {
                 result.push(trace);
             }
         }
     }
-    let files: BTreeSet<_> = result.iter().filter_map(|d| d.file.clone()).collect();
-    let dependencies = inventory.java_dependencies(&files);
-    for diagnostic in &mut result {
-        if let Some(deps) = diagnostic.file.as_ref().and_then(|file| dependencies.get(file)) {
-            diagnostic.dependencies = deps.clone();
-        }
-    }
-    let names: BTreeSet<_> = result.iter().flat_map(|d| d.symbols.iter().map(|symbol| symbol.name.clone())).collect();
-    if !names.is_empty() {
-        let preferred = result.iter().flat_map(|d| d.file.iter().chain(&d.dependencies.transitive)).cloned().collect();
-        let matches = inventory.resolve_symbols(DiagnosticLanguage::Java, preferred, &names, vec![]);
-        for symbol in result.iter_mut().flat_map(|d| &mut d.symbols) {
-            symbol.candidate_files = matches.get(&symbol.name).cloned().unwrap_or_default();
-        }
-    }
+    let files: Vec<_> = result.iter().map(|d| d.file.clone()).collect();
+    let dependencies = inventory.java_dependencies(&files.iter().flatten().cloned().collect());
+    enrichment::assign_dependencies(&mut result, files, &dependencies);
+    enrichment::resolve_symbols(inventory, DiagnosticLanguage::Java, &mut result, vec![]);
     result
 }

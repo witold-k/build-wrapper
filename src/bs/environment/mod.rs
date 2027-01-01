@@ -152,3 +152,16 @@ impl std::fmt::Display for ExecutionEnvironment {
         }
     }
 }
+
+/// Locate the executable and first native argument in an execution command.
+/// Keep the public CommandSpec shape and executed argv unchanged; only the
+/// environment adapters need to know their own executable-mode prefixes.
+pub(crate) fn native_command(command: &CommandSpec) -> (&str, usize) {
+    let args = &command.args;
+    if let Some(index) = pixi::native_program_index(args).or_else(|| container::native_program_index(command))
+        && let Some(program) = args.get(index)
+    {
+        return (program, index + 1);
+    }
+    (&command.program, 0)
+}

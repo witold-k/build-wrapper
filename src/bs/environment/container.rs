@@ -88,6 +88,17 @@ pub(crate) fn managed_option(flag: &str) -> bool {
         "--pod-id-file" | "--rootfs" | "--name")
 }
 
+pub(crate) fn valid_creation_flag(flag: &str) -> bool {
+    if let Some(name) = flag.strip_prefix("--") {
+        !name.is_empty() && !name.starts_with('-')
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    } else if let Some(name) = flag.strip_prefix('-') {
+        name.len() == 1 && name.bytes().all(|b| b.is_ascii_alphanumeric())
+    } else {
+        false
+    }
+}
+
 fn valid_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -154,12 +165,7 @@ impl ContainerEnvironment {
         // Never allow positional tokens to replace the selected image or command.
         for arg in args {
             let flag = arg.split('=').next().unwrap_or("");
-            let long = flag.strip_prefix("--");
-            let short = flag.strip_prefix('-');
-            let valid = long.is_some_and(|s| !s.is_empty() && !s.starts_with('-')
-                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-                || short.is_some_and(|s| s.len() == 1 && s.bytes().all(|b| b.is_ascii_alphanumeric()));
-            if !valid || managed_option(flag) {
+            if !valid_creation_flag(flag) || managed_option(flag) {
                 return Err(format!("invalid or managed container creation option: {flag}"));
             }
             command.args.push(arg.clone());
@@ -412,4 +418,17 @@ impl std::fmt::Display for ContainerEnvironment {
         }
         Ok(())
     }
+}
+
+pub(super) fn native_program_index(command: &CommandSpec) -> Option<usize> {
+    let args = &command.args;
+    if matches!(Path::new(&command.program).file_name().and_then(|name| name.to_str()), Some("docker" | "podman"))
+        && args.first().is_some_and(|arg| arg == "exec")
+        && args.get(1).is_some_and(|arg| arg == "--interactive")
+        && args.get(2).is_some_and(|arg| arg == "--workdir")
+    {
+        // Separator, pinned container ID, then native executable.
+        return args.iter().position(|arg| arg == "--").map(|index| index + 2);
+    }
+    None
 }

@@ -229,6 +229,18 @@ All filesystem discovery, symbol resolution and dependency analysis live in
 `symbol_to_source_resolver`; build-wrapper only parses compiler messages,
 passes the observed command and context, and serializes the results.
 
+The diagnostics facade selects capture policy and dispatches to the Rust/Cargo,
+C/C++ and Java parsers. Common text normalization and source-position parsing
+are shared, and the process runner remains compiler-independent. C/C++ and
+Java share one lazily discovered source inventory per captured stage; Cargo
+retains its own inventory when its reported crate roots or stream evidence
+differ, so unrelated paths cannot change existing resolution results.
+No inventory is discovered for quiet stages with no recognized diagnostics.
+Include stacks and related notes are scoped to contiguous compiler context;
+unrelated output cannot carry a stale include stack into another error.
+The environment adapters identify the underlying command for Cargo JSON
+capture without changing the configured command or validation fingerprint.
+
 When diagnostics occur, bounded read-only discovery in the project and
 observed/selected build directories looks for existing Make-style `.d`
 files, Ninja v4 `.ninja_deps` logs and compilation-database working
@@ -1407,6 +1419,8 @@ Explicit CLI maintenance operations:
 | `bs/cache/backends/` | Native backend-specific cache evidence (Cargo, Conan, BitBake and Make) |
 | `bs/hash.rs` | Bounded sampled file fingerprints and SHA-256 aggregation |
 | `process.rs` / `result.rs` | Shell-free execution, live/captured output and stage/result types |
+| `diagnostics/mod.rs` / `diagnostics/model.rs` | Compiler-independent capture and collection facade, stable report schema |
+| `diagnostics/{cargo,cpp,java,text}.rs` / `diagnostics/enrichment.rs` | Compiler-output parsing and shared, lazy resolver integration; no build or semantic analysis |
 | `progress.rs` | Shared default progress formatting and monotonic clock (also available at the legacy `cli::progress` path); CLI chooses console/JSON reporting |
 | `cli/vc/vc_system.rs` / `cli/vc/git_latest.rs` | Optional CLI convenience: native VC updates and Git remote branch selection |
 | `bs/clean.rs` | Guarded build-output removal and native clean |

@@ -97,3 +97,14 @@ pub(super) fn wrap_command(
     command.args = args;
     Ok(command)
 }
+
+/// Also accepts custom PIXI_BIN paths, as does wrap_command.
+pub(super) fn native_program_index(args: &[String]) -> Option<usize> {
+    if args.first().is_some_and(|arg| arg == "run")
+        && args.get(1).is_some_and(|arg| arg == "--manifest-path")
+        && args.get(3).is_some_and(|arg| arg == "--executable")
+    {
+        return args.iter().position(|arg| arg == "--").map(|index| index + 1);
+    }
+    None
+}

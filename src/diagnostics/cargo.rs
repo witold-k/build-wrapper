@@ -3,12 +3,14 @@
 
 use super::{Diagnostic, DiagnosticFrame, DiagnosticFrameKind as Kind, DiagnosticLanguage, DiagnosticLocation, DiagnosticNote, DiagnosticSymbol};
 use crate::{CommandSpec, Stage};
+use super::text::{clean, unprefix, RawLocation, reported_location};
+use super::enrichment::{self, Inventories};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use symbol_to_source_resolver::cargo_rust::RustSourceRoot;
 use symbol_to_source_resolver::source_inventory::{
-    SourceInventory, resolve_cargo_path, resolve_cargo_target,
+    resolve_cargo_path, resolve_cargo_target,
 };
 
 fn is_cargo(program: &str) -> bool {
@@ -24,37 +26,10 @@ fn is_cargo(program: &str) -> bool {
 /// install subcommand does not support this option. Never add a new command.
 pub(crate) fn json_command(command: &CommandSpec) -> Option<CommandSpec> {
     let args = &command.args;
-    let start = if is_cargo(&command.program) {
-        0
-    } else if args.first().is_some_and(|arg| arg == "run")
-        && args.get(1).is_some_and(|arg| arg == "--manifest-path")
-        && args.get(3).is_some_and(|arg| arg == "--executable")
-    {
-        // Exact executable-mode prefix produced by ExecutionEnvironment::Pixi,
-        // including a custom PIXI_BIN and optional environment name.
-        let separator = args.iter().position(|arg| arg == "--")?;
-        if !is_cargo(args.get(separator + 1)?) {
-            return None;
-        }
-        separator + 2
-    } else if matches!(
-        Path::new(&command.program)
-            .file_name()
-            .and_then(|name| name.to_str()),
-        Some("docker" | "podman")
-    ) && args.first().is_some_and(|arg| arg == "exec")
-        && args.get(1).is_some_and(|arg| arg == "--interactive")
-        && args.get(2).is_some_and(|arg| arg == "--workdir")
-    {
-        let separator = args.iter().position(|arg| arg == "--")?;
-        // exec options, separator, pinned container ID, native executable/args
-        if !is_cargo(args.get(separator + 2)?) {
-            return None;
-        }
-        separator + 3
-    } else {
+    let (program, start) = crate::environment::native_command(command);
+    if !is_cargo(program) {
         return None;
-    };
+    }
     let subcommand = args.get(start)?;
     if !matches!(
         subcommand.as_str(),
@@ -209,7 +184,7 @@ impl Context<'_> {
 /// Cargo emits one JSON object per line, intermixed with ordinary test output.
 /// Ignore unrelated events and invalid lines; never turn parsing into a
 /// build failure or substitute a guessed location.
-pub(crate) fn parse(command: &CommandSpec, stdout: &str, cwd: &Path, stage: Stage) -> Vec<Diagnostic> {
+pub(super) fn parse(inventories: &Inventories, stdout: &str, cwd: &Path, stage: Stage) -> Vec<Diagnostic> {
     let mut roots = Vec::new();
     let mut units = Vec::new();
     let mut result: Vec<_> = stdout.lines().filter_map(|line| {
@@ -255,18 +230,13 @@ pub(crate) fn parse(command: &CommandSpec, stdout: &str, cwd: &Path, stage: Stag
             rendered: diagnostic.rendered,
         })
     }).collect();
-    enrich(command, cwd, stdout, &mut result, roots, units);
+    enrich(inventories, &mut result, roots, units);
     result
 }
 
 fn stack_position(source: &str) -> Option<(&str, usize, Option<usize>)> {
-    let (prefix, last) = source.trim_end_matches(':').rsplit_once(':')?;
-    let last = last.parse::<usize>().ok()?;
-    match prefix.rsplit_once(':') {
-        Some((file, row)) if row.parse::<usize>().is_ok() =>
-            Some((file, row.parse().ok()?, Some(last))),
-        _ => Some((prefix, last, None)),
-    }
+    let raw = reported_location(source.trim_end_matches(':'))?;
+    Some((raw.path, raw.line, raw.column))
 }
 
 /// Rust compiler panics can report a textual stack, separate from Cargo JSON.
@@ -275,9 +245,9 @@ fn stack_position(source: &str) -> Option<(&str, usize, Option<usize>)> {
 pub(crate) fn compiler_panics(cwd: &Path, stage: Stage, stdout: &str, stderr: &str) -> Vec<Diagnostic> {
     let mut result = Vec::new();
     for stream in [stdout, stderr] {
-        let mut lines = stream.lines().map(super::cpp::clean).peekable();
+        let mut lines = stream.lines().map(clean).peekable();
         while let Some(line) = lines.next() {
-            let header = super::cpp::unprefix(&line);
+            let header = unprefix(&line);
             if !(header.starts_with("thread 'rustc'") && header.contains("panicked at "))
                 && !header.starts_with("error: internal compiler error")
             {
@@ -287,7 +257,7 @@ pub(crate) fn compiler_panics(cwd: &Path, stage: Stage, stdout: &str, stderr: &s
             let mut stack = false;
             for _ in 0..8 {
                 let Some(next) = lines.peek() else { break; };
-                let text = super::cpp::unprefix(next);
+                let text = unprefix(next);
                 if text.starts_with("stack backtrace:") {
                     rendered.push('\n');
                     rendered.push_str(&lines.next().unwrap());
@@ -303,7 +273,7 @@ pub(crate) fn compiler_panics(cwd: &Path, stage: Stage, stdout: &str, stderr: &s
             if !stack { continue; }
             let mut backtrace = Vec::<DiagnosticFrame>::new();
             while let Some(next) = lines.peek() {
-                let text = super::cpp::unprefix(next);
+                let text = unprefix(next);
                 if let Some((number, symbol)) = text.split_once(": ")
                     && number.parse::<usize>().is_ok() && !symbol.is_empty()
                 {
@@ -327,20 +297,16 @@ pub(crate) fn compiler_panics(cwd: &Path, stage: Stage, stdout: &str, stderr: &s
                 continue;
             }
             let position = header.split_once("panicked at ").and_then(|(_, site)| stack_position(site));
-            let locations: Vec<_> = position.into_iter().map(|(file, line, column)| DiagnosticLocation {
-                file: resolve_cargo_path(file, cwd, None, None), reported_file: file.into(),
-                line, column: column.unwrap_or(0), line_end: line, column_end: column.unwrap_or(0),
-                primary: true, label: None, suggested_replacement: None,
+            let locations: Vec<_> = position.into_iter().map(|(file, line, column)| {
+                RawLocation { path: file, line, column }.resolved(resolve_cargo_path(file, cwd, None, None), true)
             }).collect();
             result.push(Diagnostic {
-                stage, language: DiagnosticLanguage::Rust, compiler: "rustc".into(),
-                severity: "error".into(), code: None, message: header.into(),
                 file: locations.first().and_then(|location| location.file.clone()),
                 line: position.map(|(_, line, _)| line).filter(|line| *line > 0),
                 column: position.and_then(|(_, _, column)| column).filter(|column| *column > 0),
                 locations,
-                children: Vec::new(), backtrace, dependencies: Default::default(),
-                symbols: Vec::new(), package_id: None, target: None, rendered: Some(rendered),
+                backtrace, rendered: Some(rendered),
+                ..Diagnostic::new(stage, DiagnosticLanguage::Rust, "rustc", "error", header)
             });
         }
     }
@@ -362,33 +328,21 @@ fn rust_symbol(message: &str) -> Option<String> {
     Some(name.to_owned())
 }
 
-fn enrich(command: &CommandSpec, cwd: &Path, stdout: &str, diagnostics: &mut [Diagnostic], roots: Vec<RustSourceRoot>, units: Vec<Option<PathBuf>>) {
-    let queries: BTreeSet<_> = diagnostics.iter().filter(|d| d.severity == "error")
-        .filter_map(|d| rust_symbol(&d.message)).collect();
+fn enrich(inventories: &Inventories, diagnostics: &mut [Diagnostic], roots: Vec<RustSourceRoot>, units: Vec<Option<PathBuf>>) {
+    for diagnostic in diagnostics.iter_mut().filter(|d| d.severity == "error") {
+        if let Some(name) = rust_symbol(&diagnostic.message) {
+            diagnostic.symbols.push(DiagnosticSymbol { name, candidate_files: Vec::new() });
+        }
+    }
     let unit_set: BTreeSet<_> = diagnostics.iter().zip(&units).filter(|(d, _)| d.severity == "error")
         .filter_map(|(_, unit)| unit.clone()).collect();
-    if queries.is_empty() && unit_set.is_empty() { return; }
-    // Cargo already reported the crate roots. Never invoke cargo metadata or
-    // cargo-expand for diagnostics; include bounded local source directories.
-    let inventory = SourceInventory::discover_with_rust_roots(cwd, &command.args, stdout, "", &roots);
-    let dependencies = inventory.rust_dependencies(&unit_set);
-    for (diagnostic, unit) in diagnostics.iter_mut().zip(units) {
-        if let Some(unit) = unit
-            && let Some(dependencies) = dependencies.get(&unit)
-        {
-            diagnostic.dependencies = dependencies.clone();
-        }
-    }
-    if queries.is_empty() { return; }
-    let preferred = diagnostics.iter().flat_map(|d| d.file.iter().chain(&d.dependencies.transitive))
-        .cloned().chain(roots.iter().map(|root| root.path.clone())).collect();
-    let matches = inventory.resolve_symbols(DiagnosticLanguage::Rust, preferred, &queries, roots);
-    for d in diagnostics.iter_mut().filter(|d| d.severity == "error") {
-        if let Some(name) = rust_symbol(&d.message) {
-            let candidate_files = matches.get(&name).cloned().unwrap_or_default();
-            d.symbols.push(DiagnosticSymbol { name, candidate_files });
-        }
-    }
+    if unit_set.is_empty() && diagnostics.iter().all(|d| d.symbols.is_empty()) { return; }
+    // Cargo already reported the crate roots. Never invoke cargo metadata.
+    inventories.with_rust(&roots, |inventory| {
+        let dependencies = inventory.rust_dependencies(&unit_set);
+        enrichment::assign_dependencies(diagnostics, units, &dependencies);
+        enrichment::resolve_symbols(inventory, DiagnosticLanguage::Rust, diagnostics, roots.clone());
+    });
 }
 
 #[cfg(test)]
@@ -412,6 +366,18 @@ mod tests {
             json_command(&pixi).unwrap().args.last().unwrap(),
             "--message-format=json"
         );
+        for engine in ["docker", "podman"] {
+            let wrapped = CommandSpec::new(engine).args([
+                "exec", "--interactive", "--workdir", "/project",
+                "--user", "1000:1000", "--env", "MODE=dev", "--", "container-id",
+                "cargo", "test", "--", "--nocapture",
+            ]);
+            let adjusted = json_command(&wrapped).unwrap();
+            let mut expected = wrapped.args.clone();
+            expected.insert(expected.len() - 2, "--message-format=json".into());
+            assert_eq!(adjusted.args, expected);
+            assert_eq!(wrapped.args.last().unwrap(), "--nocapture");
+        }
         for args in [
             vec!["install", "--path", "."],
             vec!["metadata", "--format-version=1"],
@@ -432,7 +398,8 @@ ordinary output
 {"reason":"compiler-artifact"}
 {"reason":"compiler-message","message":{"level":"error","message":"failure","code":{"code":"E0000"},"spans":[{"file_name":"<generated>","line_start":2,"column_start":3,"line_end":2,"column_end":4,"is_primary":true}],"children":[{"level":"help","message":"use another value"}]}}
 "#;
-        let diagnostics = parse(&CommandSpec::new("cargo"), input, Path::new("."), Stage::Build);
+        let inventories = Inventories::new(Path::new("."), &[], input, "");
+        let diagnostics = parse(&inventories, input, Path::new("."), Stage::Build);
         assert_eq!(diagnostics.len(), 1);
         let diagnostic = &diagnostics[0];
         assert_eq!(diagnostic.code.as_deref(), Some("E0000"));

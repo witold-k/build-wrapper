@@ -376,3 +376,68 @@ public class BrokenProcessor extends AbstractProcessor {
     assert_eq!(frame.line, Some(9));
     assert_eq!(frame.column, None);
 }
+
+#[test]
+fn unrelated_output_resets_cpp_include_and_note_context() {
+    let f = Fixture::new();
+    f.file("old.cpp", "");
+    f.file("old.hpp", "");
+    f.file("other.hpp", "");
+    f.file("old.d", "old.o: old.cpp old.hpp\n");
+    let report = f.output(
+        "In file included from old.cpp:1:\nunrelated output\nother.hpp:3:4: error: invalid\n\
+         unrelated output\nold.hpp:5:6: note: independent detail\n\
+         In file included from old.cpp:1:\nold.hpp:2:3: error: real include\n\
+         2 | something\n  | ^\nold.hpp:8:9: note: related detail\n"
+    );
+    let diagnostics = &report.first_failure().unwrap().diagnostics;
+    assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].file, Some(f.0.join("other.hpp")));
+    assert_eq!(diagnostics[0].locations.len(), 1);
+    assert!(diagnostics[0].backtrace.is_empty());
+    assert!(diagnostics[0].children.is_empty());
+    assert!(diagnostics[0].dependencies.compilation_unit.is_none());
+    assert_eq!(diagnostics[1].severity, "note");
+    assert_eq!(diagnostics[2].locations.len(), 2);
+    assert_eq!(diagnostics[2].backtrace[0].kind, Kind::Include);
+    assert_eq!(diagnostics[2].backtrace[0].file, Some(f.0.join("old.cpp")));
+    assert_eq!(diagnostics[2].children.len(), 1);
+    assert_eq!(diagnostics[2].dependencies.compilation_unit, Some(f.0.join("old.cpp")));
+}
+
+#[test]
+fn mixed_native_diagnostics_keep_language_specific_enrichment() {
+    let f = Fixture::new();
+    f.file("main.cpp", "");
+    f.file("included.hpp", "void missing();\n");
+    f.file("native.d", "main.o: main.cpp included.hpp\n");
+    f.file("demo/Main.java", "package demo; import demo.Helper; class Main {}\n");
+    f.file("demo/Helper.java", "package demo; class Helper {}\n");
+    let report = f.output(
+        "main.cpp:3:4: error: 'missing' was not declared in this scope\n\
+         demo/Main.java:6: error: cannot find symbol\n  symbol: class Helper\n"
+    );
+    let diagnostics = &report.first_failure().unwrap().diagnostics;
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    let cpp = &diagnostics[0];
+    assert_eq!(cpp.language, DiagnosticLanguage::Cpp);
+    assert_eq!(cpp.dependencies.compilation_unit, Some(f.0.join("main.cpp")));
+    assert_eq!(cpp.symbols[0].candidate_files, vec![f.0.join("included.hpp")]);
+    let java = &diagnostics[1];
+    assert_eq!(java.language, DiagnosticLanguage::Java);
+    assert_eq!(java.symbols[0].candidate_files, vec![f.0.join("demo/Helper.java")]);
+    assert!(java.dependencies.transitive.contains(&f.0.join("demo/Helper.java")));
+}
+
+#[test]
+fn legacy_cpp_source_excerpt_does_not_detach_related_note() {
+    let f = Fixture::new();
+    f.file("main.cpp", "");
+    let report = f.output(
+        "main.cpp:3:4: error: bad template\n    bad();\n    ^~~\nmain.cpp:8:9: note: in instantiation requested here\n"
+    );
+    let diagnostics = &report.first_failure().unwrap().diagnostics;
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].children.len(), 1);
+    assert_eq!(diagnostics[0].backtrace[0].kind, Kind::TemplateInstantiation);
+}

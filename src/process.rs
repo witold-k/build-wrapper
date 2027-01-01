@@ -124,20 +124,9 @@ pub(crate) fn execute_stage_with_output(
     let start = Instant::now();
     // Only the execution copy gets the compiler's JSON option. The planned
     // commands and validation fingerprint are unchanged.
-    let json_command = if mode.is_live() {
-        None
-    } else {
-        crate::diagnostics::cargo::json_command(cmd)
-    };
-    let effective = json_command.as_ref().unwrap_or(cmd);
-    let command_cwd = effective.cwd.as_ref().map(|path| cwd.join(path)).unwrap_or_else(|| cwd.to_path_buf());
-    let cpp_capture = !mode.is_live() && crate::diagnostics::cpp::captures(stage);
-    let capture_mode = if json_command.is_some() || cpp_capture {
-        OutputMode::Capture
-    } else {
-        mode
-    };
-    let output = execute_with_output(effective, cwd, capture_mode);
+    let capture = crate::diagnostics::prepare_capture(stage, cmd, mode);
+    let effective = capture.command.as_ref();
+    let output = execute_with_output(effective, cwd, capture.mode);
     let duration_ms = start.elapsed().as_millis();
     match output {
         Ok(output) => StageResult {
@@ -152,17 +141,7 @@ pub(crate) fn execute_stage_with_output(
             diagnostics: {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                let mut diagnostics = if json_command.is_some() {
-                    crate::diagnostics::cargo::parse(effective, &stdout, &command_cwd, stage)
-                } else {
-                    Vec::new()
-                };
-                if cpp_capture {
-                    diagnostics.extend(crate::diagnostics::cargo::compiler_panics(&command_cwd, stage, &stdout, &stderr));
-                    diagnostics.extend(crate::diagnostics::cpp::parse(effective, &command_cwd, stage, &stdout, &stderr));
-                    diagnostics.extend(crate::diagnostics::java::parse(effective, &command_cwd, stage, &stdout, &stderr));
-                }
-                diagnostics
+                capture.collect(cwd, stage, &stdout, &stderr)
             },
             stdout: if mode.error_only() {
                 String::new()
