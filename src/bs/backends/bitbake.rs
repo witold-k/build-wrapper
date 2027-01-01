@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use super::backend::Backend;
+use super::Backend;
 use crate::{BuildCommands, BuildConfig, CommandSpec};
 use std::path::Path;
 
-pub(super) struct Bitbake;
+pub(in crate::bs) struct Bitbake;
 
 impl Backend for Bitbake {
     fn detect(&self, dir: &Path) -> bool {
@@ -21,11 +21,11 @@ impl Backend for Bitbake {
     }
 }
 
-pub(super) fn is_build_dir(dir: &Path) -> bool {
+pub(in crate::bs) fn is_build_dir(dir: &Path) -> bool {
     dir.join("conf/bblayers.conf").is_file() && dir.join("conf/local.conf").is_file()
 }
 
-pub(super) fn commands_with_config(config: &BuildConfig) -> Result<BuildCommands, String> {
+pub(in crate::bs) fn commands_with_config(config: &BuildConfig) -> Result<BuildCommands, String> {
     if !is_build_dir(&config.project_dir) {
         return Err("BitBake requires an initialized build directory (conf/local.conf and conf/bblayers.conf); source oe-init-build-env first".into());
     }
@@ -66,7 +66,7 @@ pub(super) fn commands_with_config(config: &BuildConfig) -> Result<BuildCommands
     })
 }
 
-pub(super) fn clean_recipes(project: &Path, recipes: &[String]) -> Result<CommandSpec, String> {
+pub(in crate::bs) fn clean_recipes(project: &Path, recipes: &[String]) -> Result<CommandSpec, String> {
     if !is_build_dir(project)
         || recipes.is_empty()
         || recipes

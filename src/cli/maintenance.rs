@@ -185,13 +185,17 @@ pub(super) fn clean_project(options: &Options) -> Result<bool, String> {
                 "Build system: {system:?}, Environment: {environment}"
             ));
         }
-        crate::clean::clean_with_output(
+        crate::clean::clean_with_observer(
             system,
             project,
             &target,
             build_targets,
             &environment,
             output_mode,
+            |event| match event {
+                crate::clean::CleanProgress::Running => progress::emit(format_args!("Clean: Running")),
+                crate::clean::CleanProgress::Removed(path) => eprintln!("Cleaned output directory: {}", path.display()),
+            },
         )
         .map(Some)
     })();

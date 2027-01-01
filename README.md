@@ -1134,22 +1134,24 @@ not an incomplete attempt to implement these systems. Native commands are
 passed as executable plus argument vectors.
 
 ```text
-CLI / recursive discovery                      cli/mod.rs
+CLI / recursive discovery                      cli/mod.rs, cli/recursive.rs
           |
           +--> Git / VC update or latest       cli/vc/vc_system.rs, cli/vc/git_latest.rs
           |    (host executable, before discovery)
           v
-Build-system dispatch + target resolution     bs/build_system.rs, bs/backend.rs
+Build-system dispatch + target resolution     bs/build_system.rs, bs/backends/mod.rs
           |
           v
-Pixi/native wrapping + release/prepare plan    bs/environment.rs, bs/command.rs
+Shared single/recursive build preparation      cli/plan.rs
+          |                                    bs/environment/, bs/command.rs
           |
           +--> validation receipt lookup       bs/cache/mod.rs, bs/cache/receipt.rs
           |          | hit
           |          +------> UpToDate report
           | miss / --force
           v
-BltRunner: profile / prepare / setup / build / lint / test / install
+BltRunner: shared stage definition for execution and receipt validation
+          |    profile / prepare / setup / build / lint / test / install
           |                                    bs/blt.rs
           v
 Native subprocess                             process.rs
@@ -1170,12 +1172,13 @@ Explicit CLI maintenance operations:
 | `bin/build-wrapper.rs` / `cli/mod.rs` | Thin binary and CLI entry points |
 | `cli/args.rs` | Typed invocation options, argument parsing, validation and help (including crate version) |
 | `cli/orchestrate.rs` / `cli/maintenance.rs` / `cli/recursive.rs` | Operation dispatch, update/clean and recursive workflows |
-| `cli/plan.rs` / `cli/pipeline.rs` / `cli/cache_control.rs` / `cli/report.rs` | Build preparation, cached execution and console/JSON reports |
-| `bs/project.rs` / `bs/install.rs` / `bs/conan.rs` | Project and target discovery, release planning and Conan preparation |
-| `bs/build_system.rs` / `bs/backend.rs` | Stable public facade, detection precedence and common backend interface |
-| `bs/{bitbake,cargo,cmake,conan,just,lake,make,maven,meson}.rs` | Backend-specific detection, commands, target directories, installation and clean policy |
-| `bs/environment.rs` / `bs/command.rs` | Executable/argument descriptions and Pixi/native environment binding |
-| `bs/blt.rs` | Deterministic, uncached library pipeline; optional stages, fail-fast execution |
+| `cli/plan.rs` / `cli/pipeline.rs` / `cli/cache_control.rs` / `cli/report.rs` | Common single-project/recursive preparation, cached execution and console/JSON reports |
+| `bs/project.rs` / `bs/install.rs` / `bs/backends/conan.rs` | Project and target discovery, release planning and Conan preparation |
+| `bs/build_system.rs` / `bs/backends/mod.rs` | Stable public facade, detection precedence and common backend interface |
+| `bs/backends/{autotools,bitbake,cargo,cmake,conan,just,lake,make,maven,meson}.rs` | Backend-specific detection, commands, target directories, installation and clean policy |
+| `bs/environment/mod.rs` / `bs/environment/pixi.rs` / `bs/command.rs` | Native/Pixi environment selection and wrapping, independent of build-system profiles |
+| `bs/environment/pixi_relocation.rs` / `bs/backends/meson_relocation.rs` | Guarded recovery of relocated Pixi prefixes and Meson build directories |
+| `bs/blt.rs` | Deterministic, uncached library pipeline; shared stage inventory used by execution and receipt validation, fail-fast execution |
 | `bs/cache/mod.rs` | CLI validation cache lifecycle, lookup and saving successful receipts |
 | `bs/cache/receipt.rs` | Receipt schema, executable identity, per-project locking, atomic persistence and invalidation |
 | `bs/cache/fingerprint.rs` / `bs/cache/environment.rs` | Input fingerprints, diagnostic differences, effective environment and toolchain probes |
@@ -1183,7 +1186,7 @@ Explicit CLI maintenance operations:
 | `bs/cache/backends/` | Native backend-specific cache evidence (Cargo, Conan, BitBake and Make) |
 | `bs/hash.rs` | Bounded sampled file fingerprints and SHA-256 aggregation |
 | `process.rs` / `result.rs` | Shell-free execution, live/captured output and stage/result types |
-| `cli/progress.rs` | Monotonic invocation-relative timestamps for wrapper status messages |
+| `progress.rs` | Shared default progress formatting and monotonic clock (also available at the legacy `cli::progress` path); CLI chooses console/JSON reporting |
 | `cli/vc/vc_system.rs` / `cli/vc/git_latest.rs` | Optional CLI convenience: native VC updates and Git remote branch selection |
 | `bs/clean.rs` | Guarded build-output removal and native clean |
 | `cli/vc/git_mrproper.rs` | Optional CLI convenience: explicit destructive Git source restore |
@@ -1191,6 +1194,24 @@ Explicit CLI maintenance operations:
 
 Direct library use of `BltRunner` deliberately stays independent of persistent
 CLI state, so aiagents and other API consumers decide whether to reuse results.
+Single-project and recursive CLI builds use the same preparation implementation,
+while retaining their respective option restrictions, native profile resolution
+and reporting order. The runner and validation receipts share the ordered
+stage inventory rather than maintaining independent stage lists.
+
+The native backend implementations are grouped under `bs/backends/`.
+Execution environment adapters live separately under `bs/environment/`;
+Pixi wraps commands without reconstructing their working directory, variables
+or conditional execution metadata. Docker and Podman remain planned adapters,
+not implemented features. Cache evidence remains in `bs/cache/backends/`.
+
+The CLI supplies progress observers to cache and clean operations, so callers
+can decide how to render progress without the build-system library depending
+on CLI modules. `ValidationCache::with_progress_observer` and
+`clean::clean_with_observer` expose these hooks to library users. Existing
+`with_diagnostics`, `clean` and `clean_with_output` callers retain their
+default progress behavior. Captured output, JSON reports, stage ordering,
+receipt schema and existing public module paths are unchanged.
 
 ## Rust library
 

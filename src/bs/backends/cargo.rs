@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use super::backend::Backend;
+use super::Backend;
 use crate::{BuildCommands, BuildConfig, CommandSpec, ExecutionEnvironment, process};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-pub(super) struct Cargo;
+pub(in crate::bs) struct Cargo;
 
 impl Backend for Cargo {
     fn detect(&self, dir: &Path) -> bool {

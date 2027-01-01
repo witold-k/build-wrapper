@@ -27,6 +27,8 @@ fn cache_api_remains_available_at_both_paths() {
         cache
     }
     let _ = same_type;
+    fn assert_compatible_auto_traits<T: Send + std::panic::UnwindSafe>() {}
+    assert_compatible_auto_traits::<build_wrapper::cache::ValidationCache<'_>>();
     let _: fn(&std::path::Path) -> Result<(), Box<dyn std::error::Error>> =
         build_wrapper::cache::invalidate;
     let _: fn(&std::path::Path) -> Result<(), Box<dyn std::error::Error>> =

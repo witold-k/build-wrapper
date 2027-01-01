@@ -10,7 +10,7 @@ pub mod mux;
 mod orchestrate;
 mod pipeline;
 mod plan;
-pub mod progress;
+pub use crate::progress;
 mod recursive;
 mod report;
 pub mod vc;

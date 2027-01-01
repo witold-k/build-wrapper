@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use super::backend::Backend;
+use super::Backend;
 use crate::{BuildCommands, BuildConfig, CommandSpec};
 use std::fs;
 use std::path::Path;
 
-pub(super) struct Make;
+pub(in crate::bs) struct Make;
 
 pub(crate) fn makefile(dir: &Path) -> Option<std::path::PathBuf> {
     ["GNUmakefile", "makefile", "Makefile"]

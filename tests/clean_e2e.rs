@@ -341,3 +341,34 @@ esac"#,
     assert!(target.join("keep").exists());
     assert!(f.project.join("src/keep").exists());
 }
+
+#[test]
+fn clean_observer_receives_live_events_without_changing_captured_report() {
+    use build_wrapper::{BuildSystem, ExecutionEnvironment, clean::{CleanProgress, clean_with_observer}};
+    use build_wrapper::process::OutputMode;
+    let f = Fixture::new();
+    // Conan without a configured Meson directory needs only guarded removal.
+    f.file("conanfile.py");
+    let target = f.project.join("build");
+    f.file("build/artifact");
+    let mut messages = Vec::new();
+    let mut observe = |event: CleanProgress<'_>| match event {
+        CleanProgress::Running => messages.push("running".to_string()),
+        CleanProgress::Removed(path) => messages.push(path.display().to_string()),
+    };
+    let report = clean_with_observer(
+        BuildSystem::Conan, &f.project, &target, &[], &ExecutionEnvironment::Native,
+        OutputMode::Live, &mut observe,
+    ).unwrap();
+    assert!(report.succeeded());
+    assert!(!target.exists());
+    assert_eq!(messages, vec!["running".to_string(), target.display().to_string()]);
+    f.file("build/artifact");
+    let report = clean_with_observer(
+        BuildSystem::Conan, &f.project, &target, &[], &ExecutionEnvironment::Native,
+        OutputMode::Capture, |_| panic!("capture must not emit live progress"),
+    ).unwrap();
+    assert!(report.succeeded());
+    assert_eq!(report.stderr, format!("Cleaned output directory: {}\n", target.display()));
+    assert!(!target.exists());
+}

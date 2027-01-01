@@ -137,9 +137,9 @@ fn validate_target_inner(
         ]
         .iter()
         .any(|marker| resolved.join(marker).exists())
-        || (super::make::makefile(&resolved).is_some()
+        || (super::backends::make::makefile(&resolved).is_some()
             && !resolved.join("CMakeCache.txt").is_file()
-            && !super::autotools::owns_build(project, &resolved))
+            && !super::backends::autotools::owns_build(project, &resolved))
         || BuildSystem::is_bitbake_build_dir(&resolved)
     {
         return Err(format!(
@@ -175,7 +175,19 @@ fn validate_target_inner(
     Ok(resolved)
 }
 
-fn remove_output(project: &Path, target: &Path, live: bool, result: &mut StageResult) {
+/// Wrapper-owned live progress during native clean and guarded output removal.
+pub enum CleanProgress<'a> {
+    Running,
+    Removed(&'a Path),
+}
+
+fn remove_output(
+    project: &Path,
+    target: &Path,
+    live: bool,
+    result: &mut StageResult,
+    observer: &mut impl FnMut(CleanProgress<'_>),
+) {
     let removal =
         validate_target(project, target).and_then(|path| match fs::remove_dir_all(&path) {
             Ok(()) => Ok(()),
@@ -184,11 +196,10 @@ fn remove_output(project: &Path, target: &Path, live: bool, result: &mut StageRe
         });
     match removal {
         Ok(()) => {
-            let message = format!("Cleaned output directory: {}\n", target.display());
             if live {
-                eprint!("{message}");
+                observer(CleanProgress::Removed(target));
             } else {
-                result.stderr.push_str(&message);
+                result.stderr.push_str(&format!("Cleaned output directory: {}\n", target.display()));
             }
         }
         Err(err) => {
@@ -229,6 +240,25 @@ pub fn clean_with_output(
     mode: OutputMode,
 ) -> Result<StageResult, String> {
     crate::progress::init();
+    clean_with_observer(system, project, target, recipes, environment, mode, |event| {
+        match event {
+            CleanProgress::Running => crate::progress::emit(format_args!("Clean: Running")),
+            CleanProgress::Removed(path) => eprintln!("Cleaned output directory: {}", path.display()),
+        }
+    })
+}
+
+/// Execute clean with caller-controlled live progress. Captured output and
+/// error reporting are unchanged; no progress callback runs in capture mode.
+pub fn clean_with_observer(
+    system: BuildSystem,
+    project: &Path,
+    target: &Path,
+    recipes: &[String],
+    environment: &ExecutionEnvironment,
+    mode: OutputMode,
+    mut observer: impl FnMut(CleanProgress<'_>),
+) -> Result<StageResult, String> {
     let live = mode.is_live();
     let project = &project
         .canonicalize()
@@ -246,7 +276,7 @@ pub fn clean_with_output(
         let t = target.to_str().ok_or("clean target is not UTF-8")?;
         system.backend().clean_command(project, target, t)?
     } else {
-        Some(super::bitbake::clean_recipes(project, recipes)?)
+        Some(super::backends::bitbake::clean_recipes(project, recipes)?)
     };
     let needs_configuration = command.is_some() && system.backend().clean_needs_configured_dir();
     let command = command
@@ -254,7 +284,7 @@ pub fn clean_with_output(
         .transpose()?;
     let started = Instant::now();
     if live {
-        crate::progress::emit(format_args!("Clean: Running"));
+        observer(CleanProgress::Running);
     }
     let mut result = StageResult {
         stage: Stage::Clean,
@@ -268,7 +298,7 @@ pub fn clean_with_output(
         error: None,
     };
     if !needs_configuration && let Some(target) = &target {
-        remove_output(project, target, live, &mut result);
+        remove_output(project, target, live, &mut result, &mut observer);
     }
     if result.succeeded()
         && let Some(command) = command
@@ -283,7 +313,7 @@ pub fn clean_with_output(
         && let Some(target) = &target
         && (needs_configuration || target.exists())
     {
-        remove_output(project, target, live, &mut result);
+        remove_output(project, target, live, &mut result, &mut observer);
     }
     result.duration_ms = started.elapsed().as_millis();
     Ok(result)

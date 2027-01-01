@@ -143,43 +143,10 @@ impl BltRunner {
                     }),
                 });
         let mut results = Vec::new();
-        let mut stages = Vec::new();
-        if self.profile_check.is_some() {
-            stages.push((Stage::ProfileCheck, self.profile_check.as_ref()));
-            stages.push((Stage::ProfileDetect, self.profile_detect.as_ref()));
-        }
-        stages.extend(
-            self.recipe_exports
-                .iter()
-                .map(|cmd| (Stage::RecipeExport, Some(cmd))),
-        );
-        stages.extend([
-            (Stage::Prepare, self.prepare.as_ref()),
-            (
-                Stage::Setup,
-                if setup_enabled {
-                    self.commands.setup.as_ref()
-                } else {
-                    None
-                },
-            ),
-        ]);
-        if !self.configure_only {
-            stages.extend([
-                (Stage::Build, self.commands.build.as_ref()),
-                (Stage::Lint, self.commands.lint.as_ref()),
-                (Stage::Test, self.commands.test.as_ref()),
-            ]);
-            if self.install.is_some() {
-                stages.push((Stage::Install, self.install.as_ref()));
-            }
-        }
+        let stages = self.stage_commands(self.configure_only, setup_enabled);
         let mut default_profile_exists = false;
         let mut failed = false;
         for (stage, command) in stages {
-            if stage == Stage::Prepare && self.prepare.is_none() {
-                continue;
-            }
             let result = if failed {
                 StageResult {
                     stage,
@@ -261,6 +228,47 @@ impl BltRunner {
         Ok(RunReport { stages: results })
     }
 
+    /// The ordered stage inventory shared by execution and receipt validation.
+    /// Setup remains present even when its command is disabled.
+    pub(crate) fn stage_commands(
+        &self,
+        configure_only: bool,
+        setup_enabled: bool,
+    ) -> Vec<(Stage, Option<&CommandSpec>)> {
+        let mut stages = Vec::new();
+        if self.profile_check.is_some() {
+            stages.push((Stage::ProfileCheck, self.profile_check.as_ref()));
+            stages.push((Stage::ProfileDetect, self.profile_detect.as_ref()));
+        }
+        stages.extend(
+            self.recipe_exports
+                .iter()
+                .map(|cmd| (Stage::RecipeExport, Some(cmd))),
+        );
+        if self.prepare.is_some() {
+            stages.push((Stage::Prepare, self.prepare.as_ref()));
+        }
+        stages.push((
+            Stage::Setup,
+            if setup_enabled {
+                self.commands.setup.as_ref()
+            } else {
+                None
+            },
+        ));
+        if !configure_only {
+            stages.extend([
+                (Stage::Build, self.commands.build.as_ref()),
+                (Stage::Lint, self.commands.lint.as_ref()),
+                (Stage::Test, self.commands.test.as_ref()),
+            ]);
+            if self.install.is_some() {
+                stages.push((Stage::Install, self.install.as_ref()));
+            }
+        }
+        stages
+    }
+
     fn skipped(stage: Stage) -> StageResult {
         StageResult {
             stage,
@@ -277,14 +285,14 @@ impl BltRunner {
 
     pub(crate) fn command_enabled(&self, cmd: &CommandSpec) -> Result<bool, String> {
         if let Some(path) = &cmd.when_autoreconf_needed
-            && !super::autotools::needs_bootstrap(&self.project_dir.join(path))
+            && !super::backends::autotools::needs_bootstrap(&self.project_dir.join(path))
         {
             return Ok(false);
         }
         if let Some(target) = &cmd.when_make_target {
             let cwd = cmd.cwd.as_ref().map(|path| self.project_dir.join(path))
                 .unwrap_or_else(|| self.project_dir.clone());
-            if !super::make::has_target(&cwd, target) {
+            if !super::backends::make::has_target(&cwd, target) {
                 return Ok(false);
             }
         }

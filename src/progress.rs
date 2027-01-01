@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 static START: OnceLock<Instant> = OnceLock::new();
 static JSON_PROGRESS: Mutex<Option<String>> = Mutex::new(None);
 
-pub(super) fn begin_json() {
+pub(crate) fn begin_json() {
     *JSON_PROGRESS.lock().unwrap() = Some(String::new());
 }
 
-pub(super) fn take_json() -> String {
+pub(crate) fn take_json() -> String {
     JSON_PROGRESS.lock().unwrap().take().unwrap_or_default()
 }
 

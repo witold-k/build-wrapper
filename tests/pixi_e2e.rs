@@ -77,9 +77,19 @@ fn detects_nearest_manifest_without_confusing_plain_pyproject() {
 
 #[test]
 fn wraps_all_stages_without_changing_arguments_or_environment() {
-    let original = CommandSpec::new("program")
-        .args(["arg with spaces", "-v", "$HOME", "; echo no", ""])
-        .env("EXAMPLE", "some value");
+    let original = CommandSpec {
+        when_autoreconf_needed: Some("bootstrap".into()),
+        when_make_target: Some("check".into()),
+        when_meson_target: Some(build_wrapper::MesonTarget {
+            introspection: "build/meson-info/intro-targets.json".into(),
+            name: "lint".into(),
+        }),
+        when_meson_tests: Some("build/meson-info/intro-tests.json".into()),
+        ..CommandSpec::new("program")
+            .args(["arg with spaces", "-v", "$HOME", "; echo no", ""])
+            .env("EXAMPLE", "some value")
+            .cwd("component")
+    };
     let commands = BuildCommands {
         setup: Some(original.clone()),
         build: Some(original.clone()),
@@ -113,6 +123,11 @@ fn wraps_all_stages_without_changing_arguments_or_environment() {
             ]
         );
         assert_eq!(cmd.env, original.env);
+        assert_eq!(cmd.cwd, original.cwd);
+        assert_eq!(cmd.when_autoreconf_needed, original.when_autoreconf_needed);
+        assert_eq!(cmd.when_make_target, original.when_make_target);
+        assert_eq!(cmd.when_meson_target, original.when_meson_target);
+        assert_eq!(cmd.when_meson_tests, original.when_meson_tests);
     }
     assert_eq!(
         ExecutionEnvironment::Native.wrap(commands).unwrap().build,

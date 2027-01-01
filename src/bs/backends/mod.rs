@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
+//! Native build-system profiles and their shared dispatch interface.
+
+pub(crate) mod autotools;
+pub(super) mod bitbake;
+pub(super) mod cargo;
+pub(super) mod cmake;
+pub(crate) mod conan;
+pub(super) mod just;
+pub(super) mod lake;
+pub(crate) mod make;
+pub(super) mod maven;
+pub(super) mod meson;
+pub(crate) mod meson_relocation;
+
 use crate::{BuildCommands, BuildConfig, CommandSpec, ExecutionEnvironment};
 use std::path::{Path, PathBuf};
 

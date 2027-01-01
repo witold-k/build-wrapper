@@ -3,7 +3,7 @@
 
 //! Output paths, build evidence and dependency/installation snapshots.
 
-use super::{Fallible, ValidationCache, timing};
+use super::{Fallible, ValidationCache};
 use super::backends::cargo::cargo_output_tree;
 use super::backends::conan::{conan_inventory, conan_storage};
 use super::environment::{Env, home};
@@ -100,8 +100,7 @@ impl ValidationCache<'_> {
         if self.system == BuildSystem::Conan {
             self.native_conan_source_revision(&mut output)?;
         }
-        timing(
-            self.diagnostics,
+        self.diagnostics.timing(
             started,
             format_args!("Build outputs: {count} files"),
         );
@@ -125,8 +124,7 @@ impl ValidationCache<'_> {
                 self.system,
             );
             if let Err(err) = &inventory {
-                timing(
-                    self.diagnostics,
+                self.diagnostics.timing(
                     started,
                     format_args!("Conan inventory failed at {}: {err}", storage.display()),
                 );
@@ -141,8 +139,7 @@ impl ValidationCache<'_> {
             dependency_files +=
                 optional_tree(&mut output, &home(values)?.join(".m2/repository"), false)?;
         }
-        timing(
-            self.diagnostics,
+        self.diagnostics.timing(
             started,
             format_args!("Backend dependency outputs: {dependency_files} files"),
         );
@@ -167,8 +164,7 @@ impl ValidationCache<'_> {
                 )
             })
             .transpose()?;
-        timing(
-            self.diagnostics,
+        self.diagnostics.timing(
             started,
             format_args!("Installation evidence"),
         );

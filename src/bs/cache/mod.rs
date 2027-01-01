@@ -25,6 +25,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io;
+use std::panic::RefUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -32,14 +33,25 @@ const CACHE_DIR: &str = ".build-wrapper-cache";
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 
-// Keep JSON stdout untouched; only emit phases when the CLI requested
-// diagnostics explicitly.
-fn timing(enabled: bool, start: Instant, message: std::fmt::Arguments<'_>) {
-    if enabled {
-        crate::progress::emit(format_args!(
-            "Cache: {message} ({} ms)",
-            start.elapsed().as_millis()
-        ));
+/// Transient diagnostic detail; never included in a receipt or fingerprint.
+#[derive(Clone, Copy)]
+struct CacheDiagnostics<'a> {
+    enabled: bool,
+    observer: &'a (dyn Fn(std::fmt::Arguments<'_>) + Sync + RefUnwindSafe),
+}
+
+impl CacheDiagnostics<'_> {
+    fn emit(&self, message: std::fmt::Arguments<'_>) {
+        (self.observer)(message);
+    }
+
+    fn timing(&self, start: Instant, message: std::fmt::Arguments<'_>) {
+        if self.enabled {
+            self.emit(format_args!(
+                "Cache: {message} ({} ms)",
+                start.elapsed().as_millis()
+            ));
+        }
     }
 }
 
@@ -53,7 +65,7 @@ pub struct ValidationCache<'a> {
     input_details: RefCell<Option<InputDetails>>,
     make_ignored_before: BTreeSet<PathBuf>,
     make_outputs: RefCell<BTreeSet<PathBuf>>,
-    diagnostics: bool,
+    diagnostics: CacheDiagnostics<'a>,
     _lock: File,
 }
 
@@ -98,15 +110,28 @@ impl<'a> ValidationCache<'a> {
             input_details: RefCell::new(None),
             make_ignored_before,
             make_outputs: RefCell::new(make_outputs),
-            diagnostics: false,
+            diagnostics: CacheDiagnostics {
+                enabled: false,
+                observer: &crate::progress::emit,
+            },
             state,
             _lock: lock,
         })
     }
     pub fn with_diagnostics(mut self, enabled: bool) -> Self {
-        self.diagnostics = enabled;
+        self.diagnostics.enabled = enabled;
         self
     }
+    /// Deliver enabled diagnostic messages to the caller instead of the
+    /// default progress formatter. Does not change cache lookup or storage.
+    pub fn with_progress_observer(
+        mut self,
+        observer: &'a (dyn Fn(std::fmt::Arguments<'_>) + Sync + RefUnwindSafe),
+    ) -> Self {
+        self.diagnostics.observer = observer;
+        self
+    }
+
     pub fn clear(&self) -> Fallible<()> {
         match fs::remove_file(&self.state) {
             Ok(()) => Ok(()),
@@ -115,24 +140,11 @@ impl<'a> ValidationCache<'a> {
         }
     }
     fn expected_stages(&self) -> Vec<Stage> {
-        let mut stages = Vec::new();
-        if self.runner.profile_check.is_some() {
-            stages.extend([Stage::ProfileCheck, Stage::ProfileDetect]);
-        }
-        stages.extend(
-            self.runner
-                .recipe_exports
-                .iter()
-                .map(|_| Stage::RecipeExport),
-        );
-        if self.runner.prepare.is_some() {
-            stages.push(Stage::Prepare);
-        }
-        stages.extend([Stage::Setup, Stage::Build, Stage::Lint, Stage::Test]);
-        if self.runner.install.is_some() {
-            stages.push(Stage::Install);
-        }
-        stages
+        self.runner
+            .stage_commands(false, true)
+            .into_iter()
+            .map(|(stage, _)| stage)
+            .collect()
     }
 
     pub fn hit(&self) -> Fallible<RunReport> {
@@ -266,8 +278,8 @@ impl<'a> ValidationCache<'a> {
                 })
         });
         let wrapper = receipt_wrapper(self_binary.as_deref())?;
-        if self.diagnostics && wrapper != wrapper_identity()?.digest {
-            crate::progress::emit(format_args!(
+        if self.diagnostics.enabled && wrapper != wrapper_identity()?.digest {
+            self.diagnostics.emit(format_args!(
                 "Cache: Certified self-install replacement executable"
             ));
         }
@@ -290,12 +302,12 @@ impl<'a> ValidationCache<'a> {
             if let Err(err) = serde_json::to_vec(&*samples)
                 .map_err(Into::into)
                 .and_then(|bytes| atomic_write(&self.state.with_file_name(SAMPLES), &bytes))
-                && self.diagnostics
+                && self.diagnostics.enabled
             {
-                crate::progress::emit(format_args!("Cache: Sample memo not saved: {err}"));
+                self.diagnostics.emit(format_args!("Cache: Sample memo not saved: {err}"));
             }
         }
-        timing(self.diagnostics, started, format_args!("Sample memo saved"));
+        self.diagnostics.timing(started, format_args!("Sample memo saved"));
         atomic_write(&self.state, &serde_json::to_vec(&receipt)?)
             .map_err(|err| format!("cannot write receipt {}: {err}", self.state.display()).into())
     }

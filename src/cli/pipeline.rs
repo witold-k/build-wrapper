@@ -102,7 +102,9 @@ fn run_cached_pipeline(
         progress::emit(format_args!("Cache: Opening validation state"));
     }
     let cache = match crate::cache::ValidationCache::new(runner, system, target, environment) {
-        Ok(cache) => cache.with_diagnostics(diagnostics),
+        Ok(cache) => cache
+            .with_diagnostics(diagnostics)
+            .with_progress_observer(&progress::emit),
         Err(err) => {
             if !json || diagnostics {
                 progress::emit(format_args!("Cache unavailable: {err}"));

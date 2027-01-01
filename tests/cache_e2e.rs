@@ -1770,3 +1770,31 @@ echo artifact > build/main.o
     assert!(result.stages.iter().all(|stage| stage.diagnostics.is_empty()));
     assert_eq!(f.calls(), calls);
 }
+
+#[test]
+fn diagnostic_observer_preserves_the_input_fingerprint() {
+    use build_wrapper::{BltRunner, BuildSystem, ExecutionEnvironment, cache::ValidationCache};
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    let f = Fixture::new();
+    f.file("Makefile", "all:\n\t@echo build\n");
+    let system = BuildSystem::Make;
+    let target = Path::new("build");
+    let runner = BltRunner::new(&f.project, system.commands(&f.project, target));
+    let environment = ExecutionEnvironment::Native;
+    let messages = Mutex::new(Vec::new());
+    let observe = |message: std::fmt::Arguments<'_>| {
+        messages.lock().unwrap().push(message.to_string());
+    };
+    let cache = ValidationCache::new(&runner, system, target, &environment)
+        .unwrap()
+        .with_progress_observer(&observe);
+    let baseline = cache.input_before().unwrap();
+    assert!(messages.lock().unwrap().is_empty());
+    let cache = cache.with_diagnostics(true);
+    assert_eq!(cache.input_before().unwrap(), baseline);
+    assert!(messages.lock().unwrap().iter().any(|message| {
+        message.starts_with("Cache: Effective environment (")
+    }));
+}

@@ -3,7 +3,7 @@
 
 //! Input fingerprints and diagnostic differences.
 
-use super::{Fallible, ValidationCache, timing};
+use super::{Fallible, ValidationCache};
 use super::backends::cargo::cargo_inputs;
 use super::environment::{Env, cargo_home, conan_home, effective_env, env_path, home, program_path, tool_fingerprint};
 use super::inventory::{inventory_tree, optional_tree};
@@ -69,8 +69,7 @@ impl ValidationCache<'_> {
         }
         let started = Instant::now();
         let values = effective_env(self.environment, project)?;
-        timing(
-            self.diagnostics,
+        self.diagnostics.timing(
             started,
             format_args!("Effective environment"),
         );
@@ -80,7 +79,7 @@ impl ValidationCache<'_> {
         // The executable digest is checked separately in the receipt.
         // Capture it now, while the running executable still exists.
         wrapper_identity()?;
-        timing(self.diagnostics, started, format_args!("Wrapper identity"));
+        self.diagnostics.timing(started, format_args!("Wrapper identity"));
         let started = Instant::now();
         hash.bytes(
             format!(
@@ -115,14 +114,14 @@ impl ValidationCache<'_> {
             ) {
                 hash.bytes(key.as_bytes());
                 hash.bytes(value.as_bytes());
-                if self.diagnostics {
+                if self.diagnostics.enabled {
                     let mut digest = Hash::default();
                     digest.bytes(value.as_bytes());
                     details.environment.insert(key.clone(), digest.finish());
                 }
             }
         }
-        details.checkpoint(self.diagnostics, "commands and effective environment", &hash);
+        details.checkpoint(self.diagnostics.enabled, "commands and effective environment", &hash);
         // Fingerprint explicit toolchain/configuration files and compiler
         // overrides even when they live outside the project.
         for key in [
@@ -172,9 +171,8 @@ impl ValidationCache<'_> {
         }
         // Never persist raw environment or command data; only digests.
         tool_fingerprint(&mut hash, project, &values, self.system, self.environment)?;
-        details.checkpoint(self.diagnostics, "toolchain executables", &hash);
-        timing(
-            self.diagnostics,
+        details.checkpoint(self.diagnostics.enabled, "toolchain executables", &hash);
+        self.diagnostics.timing(
             started,
             format_args!("Toolchain and commands"),
         );
@@ -237,9 +235,8 @@ impl ValidationCache<'_> {
                 hash.bytes(&output.stdout);
             }
         }
-        details.checkpoint(self.diagnostics, "Git revision and submodules", &hash);
-        timing(
-            self.diagnostics,
+        details.checkpoint(self.diagnostics.enabled, "Git revision and submodules", &hash);
+        self.diagnostics.timing(
             started,
             format_args!("Git revision and submodules"),
         );
@@ -257,7 +254,7 @@ impl ValidationCache<'_> {
                 self.diagnostics,
             )?;
         }
-        details.checkpoint(self.diagnostics, "Cargo dependency graph", &hash);
+        details.checkpoint(self.diagnostics.enabled, "Cargo dependency graph", &hash);
         let started = Instant::now();
         for ancestor in project.ancestors() {
             for file in [
@@ -279,7 +276,7 @@ impl ValidationCache<'_> {
                 hash.optional(&ancestor.join(file), true)?;
             }
         }
-        details.checkpoint(self.diagnostics, "project and ancestor configuration", &hash);
+        details.checkpoint(self.diagnostics.enabled, "project and ancestor configuration", &hash);
         if let ExecutionEnvironment::Pixi { manifest, .. } = self.environment {
             hash.file(manifest, true)?;
             hash.file(&manifest.with_file_name("pixi.lock"), true)?;
@@ -288,7 +285,7 @@ impl ValidationCache<'_> {
                 return Err("Pixi package inventory absent".into());
             }
         }
-        details.checkpoint(self.diagnostics, "Pixi package inventory", &hash);
+        details.checkpoint(self.diagnostics.enabled, "Pixi package inventory", &hash);
         if matches!(self.system, BuildSystem::Conan | BuildSystem::Meson) {
             let home = conan_home(&values)?;
             hash.exact_configuration(|hash| -> Fallible<()> {
@@ -303,10 +300,10 @@ impl ValidationCache<'_> {
                 optional_tree(hash, &home.join("profiles"), true)?;
                 Ok(())
             })?;
-            details.checkpoint(self.diagnostics, "Conan configuration and profiles", &hash);
+            details.checkpoint(self.diagnostics.enabled, "Conan configuration and profiles", &hash);
             // Extensions are executable inputs, not merely declarative data.
             optional_tree(&mut hash, &home.join("extensions"), true)?;
-            details.checkpoint(self.diagnostics, "Conan extensions", &hash);
+            details.checkpoint(self.diagnostics.enabled, "Conan extensions", &hash);
         }
         if self.system == BuildSystem::Maven {
             let home = home(&values)?.join(".m2");
@@ -365,9 +362,8 @@ impl ValidationCache<'_> {
                 }
             }
         }
-        details.checkpoint(self.diagnostics, "configuration and environment inventories", &hash);
-        timing(
-            self.diagnostics,
+        details.checkpoint(self.diagnostics.enabled, "configuration and environment inventories", &hash);
+        self.diagnostics.timing(
             started,
             format_args!("Configuration and environment inventories"),
         );
@@ -399,16 +395,14 @@ impl ValidationCache<'_> {
             )?;
             files += count;
             if root != project {
-                timing(
-                    self.diagnostics,
+                self.diagnostics.timing(
                     root_started,
                     format_args!("Additional source root {}: {count} files", root.display()),
                 );
             }
         }
         let samples = self.samples.borrow();
-        timing(
-            self.diagnostics,
+        self.diagnostics.timing(
             started,
             format_args!(
                 "Sources: {files} files, {} sampled, {} reused",
@@ -416,7 +410,7 @@ impl ValidationCache<'_> {
                 samples.reused - reused_before
             ),
         );
-        if self.diagnostics {
+        if self.diagnostics.enabled {
             details.checkpoint(true, "source files", &hash);
             details.files = samples.diagnostic_files();
             self.input_details.replace(Some(details));

@@ -171,14 +171,14 @@ pub(crate) fn recover(
     // Validate all candidates before the first removal. This also rejects
     // source trees and Git-tracked files, even if metadata claims relocation.
     for dir in &stale {
-        super::clean::validate_relocated_target(project, dir)?;
+        crate::bs::clean::validate_relocated_target(project, dir)?;
     }
     let mut removed = Vec::new();
     for dir in stale {
         if !relocated(project, &dir) {
             continue;
         }
-        super::clean::validate_relocated_target(project, &dir)?;
+        crate::bs::clean::validate_relocated_target(project, &dir)?;
         match fs::remove_dir_all(&dir) {
             Ok(()) => removed.push(dir),
             Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -294,9 +294,9 @@ mod tests {
         fs::write(registry.join("build/keep"), "registry").unwrap();
 
         // The exception must not apply to ordinary explicit cleanup.
-        assert!(super::super::clean::validate_target(&current.0, &stale).is_err());
+        assert!(crate::bs::clean::validate_target(&current.0, &stale).is_err());
         let validate =
-            |path: &Path| super::super::clean::validate_relocated_target(&current.0, path);
+            |path: &Path| crate::bs::clean::validate_relocated_target(&current.0, path);
         assert!(validate(&stale).is_ok());
         for protected in [
             cargo.clone(),
@@ -316,7 +316,7 @@ mod tests {
             );
         }
         assert!(
-            super::super::clean::validate_relocated_target(&registry, &registry.join("build"))
+            crate::bs::clean::validate_relocated_target(&registry, &registry.join("build"))
                 .is_err()
         );
         assert_eq!(

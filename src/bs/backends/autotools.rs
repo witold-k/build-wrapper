@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use super::backend::Backend;
+use super::Backend;
 use super::make::{has_target, staged_install};
 use crate::{BuildCommands, BuildConfig, CommandSpec};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub(super) struct Autotools;
+pub(in crate::bs) struct Autotools;
 
 fn has_autoconf_input(project: &Path) -> bool {
     project.join("configure.ac").is_file() || project.join("configure.in").is_file()
@@ -45,7 +45,7 @@ pub(crate) fn owns_build(project: &Path, target: &Path) -> bool {
 }
 
 pub(crate) fn prepare_target(project: &Path, target: &Path) -> Result<(), String> {
-    let target = super::clean::validate_target(project, target)?;
+    let target = crate::bs::clean::validate_target(project, target)?;
     fs::create_dir_all(&target).map_err(|e| {
         format!(
             "cannot create Autotools build directory {}: {e}",

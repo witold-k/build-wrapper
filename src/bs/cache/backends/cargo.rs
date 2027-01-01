@@ -3,7 +3,7 @@
 
 //! Cargo dependency graph, output tree and installation registry evidence.
 
-use super::super::{CACHE_DIR, Fallible, timing};
+use super::super::{CACHE_DIR, CacheDiagnostics, Fallible};
 use super::super::environment::{Env, cargo_home, env_path, probe};
 use super::super::inventory::tree;
 use crate::ExecutionEnvironment;
@@ -150,7 +150,7 @@ pub(in crate::bs::cache) fn cargo_inputs(
     environment: &ExecutionEnvironment,
     roots: &mut BTreeSet<PathBuf>,
     values: &Env,
-    diagnostics: bool,
+    diagnostics: CacheDiagnostics<'_>,
 ) -> Fallible<()> {
     let started = Instant::now();
     // Offline: a cache probe must not update remote dependencies. Full
@@ -159,8 +159,7 @@ pub(in crate::bs::cache) fn cargo_inputs(
     let bytes = match probe(environment, project, "cargo", &args) {
         Ok(bytes) => bytes,
         Err(_) => {
-            timing(
-                diagnostics,
+            diagnostics.timing(
                 started,
                 format_args!(
                     "Cargo all-platform metadata unavailable; retrying configured targets"
@@ -183,8 +182,7 @@ pub(in crate::bs::cache) fn cargo_inputs(
                     // Cargo to acquire those inputs, but never let this cache
                     // repair change an existing dependency resolution.
                     // Cargo's configured offline mode still applies.
-                    timing(
-                        diagnostics,
+                    diagnostics.timing(
                         started,
                         format_args!(
                             "Cargo filtered metadata unavailable offline; retrying with --locked"
@@ -208,7 +206,7 @@ pub(in crate::bs::cache) fn cargo_inputs(
             }
         }
     };
-    timing(diagnostics, started, format_args!("Cargo metadata"));
+    diagnostics.timing(started, format_args!("Cargo metadata"));
     let started = Instant::now();
     let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
     let selection = cargo_selection(&raw, project);
@@ -254,8 +252,7 @@ pub(in crate::bs::cache) fn cargo_inputs(
             files += tree(hash, root, &[], false)?;
         }
     }
-    timing(
-        diagnostics,
+    diagnostics.timing(
         started,
         format_args!("Cargo dependencies: {selected}/{total} packages, {files} external files"),
     );

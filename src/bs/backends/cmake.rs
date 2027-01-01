@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use super::backend::Backend;
+use super::Backend;
 use crate::{BuildCommands, BuildConfig, CommandSpec};
 use std::path::{Path, PathBuf};
 
-pub(super) struct Cmake;
+pub(in crate::bs) struct Cmake;
 
 impl Backend for Cmake {
     fn detect(&self, dir: &Path) -> bool {

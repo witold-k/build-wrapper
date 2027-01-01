@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use super::{autotools, backend::Backend, bitbake, cargo, cmake, conan, just, lake, make, maven, meson};
+use super::backends::{autotools, Backend, bitbake, cargo, cmake, conan, just, lake, make, maven, meson};
 use crate::{BuildCommands, ExecutionEnvironment};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -61,7 +61,7 @@ impl BuildSystem {
         }
     }
 
-    /// One dispatch point; concrete backend commands and policy live in bs/.
+    /// One dispatch point; concrete backend commands and policy live in bs/backends/.
     pub(super) fn backend(self) -> &'static dyn Backend {
         match self {
             Self::Autotools => &autotools::Autotools,

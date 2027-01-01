@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use super::backend::{Backend, append_setup_args};
+use super::{Backend, append_setup_args};
 use crate::{
     BltRunner, BuildCommands, BuildConfig, BuildSystem, CommandSpec, ExecutionEnvironment,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub(super) struct Conan;
+pub(in crate::bs) struct Conan;
 
 impl Backend for Conan {
     fn detect(&self, dir: &Path) -> bool {
@@ -98,7 +98,7 @@ impl Backend for Conan {
         if !target.join("meson/meson-private/coredata.dat").is_file() {
             return Ok(None);
         }
-        let nested = super::clean::validate_target(project, &target.join("meson"))?;
+        let nested = crate::bs::clean::validate_target(project, &target.join("meson"))?;
         let nested = nested.to_str().ok_or("Meson target is not UTF-8")?;
         Ok(Some(
             CommandSpec::new("meson").args(["compile", "-C", nested, "--clean"]),
@@ -142,7 +142,7 @@ pub(crate) fn native_test(project: &Path, target: &Path) -> Result<CommandSpec, 
     })
 }
 
-pub(super) fn has_text_recipe(dir: &Path) -> bool {
+pub(in crate::bs) fn has_text_recipe(dir: &Path) -> bool {
     dir.join("conanfile.txt").is_file()
 }
 

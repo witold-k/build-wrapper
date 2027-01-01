@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use super::backend::Backend;
+use super::Backend;
 use crate::{BuildCommands, CommandSpec};
 use std::path::Path;
 
-pub(super) struct Lake;
+pub(in crate::bs) struct Lake;
 
 impl Backend for Lake {
     fn detect(&self, dir: &Path) -> bool {
