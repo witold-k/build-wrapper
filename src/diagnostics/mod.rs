@@ -10,6 +10,6 @@ pub(crate) mod java;
 mod model;
 
 pub use model::{
-    DependencyScope, Diagnostic, DiagnosticDependencies, DiagnosticLanguage, DiagnosticLocation,
+    DependencyScope, Diagnostic, DiagnosticDependencies, DiagnosticFrame, DiagnosticFrameKind, DiagnosticLanguage, DiagnosticLocation,
     DiagnosticNote, DiagnosticSymbol,
 };

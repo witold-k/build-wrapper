@@ -32,6 +32,50 @@ pub struct DiagnosticNote {
     pub children: Vec<DiagnosticNote>,
 }
 
+/// Compiler-reported context; not a reconstructed call graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticFrameKind {
+    MacroExpansion,
+    MacroDefinition,
+    TemplateInstantiation,
+    Include,
+    RelatedLocation,
+    StackFrame,
+    CompilerContext,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DiagnosticFrame {
+    pub kind: DiagnosticFrameKind,
+    pub message: String,
+    /// Resolved source path, if known. Never inferred from symbol candidates.
+    pub file: Option<PathBuf>,
+    /// Original filename supplied by the compiler, including unresolved paths.
+    pub reported_file: Option<String>,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+}
+
+impl DiagnosticFrame {
+    pub(super) fn from_location(
+        kind: DiagnosticFrameKind,
+        message: impl Into<String>,
+        location: &DiagnosticLocation,
+    ) -> Self {
+        Self {
+            kind, message: message.into(), file: location.file.clone(),
+            reported_file: Some(location.reported_file.clone()),
+            line: (location.line > 0).then_some(location.line),
+            column: (location.column > 0).then_some(location.column),
+        }
+    }
+
+    pub(super) fn unlocated(kind: DiagnosticFrameKind, message: impl Into<String>) -> Self {
+        Self { kind, message: message.into(), file: None, reported_file: None, line: None, column: None }
+    }
+}
+
 /// Syntactic symbol lookup results, not verified language-level bindings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DiagnosticSymbol {
@@ -52,6 +96,9 @@ pub struct Diagnostic {
     pub column: Option<usize>,
     pub locations: Vec<DiagnosticLocation>,
     pub children: Vec<DiagnosticNote>,
+    /// Ordered contextual frames emitted by the compiler. Empty when none are reported.
+    #[serde(default)]
+    pub backtrace: Vec<DiagnosticFrame>,
     pub dependencies: DiagnosticDependencies,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symbols: Vec<DiagnosticSymbol>,

@@ -4,7 +4,7 @@
 //! Maven and plain javac diagnostics, independent of the forwarding backend.
 use super::cpp::{clean, unprefix};
 use symbol_to_source_resolver::source_inventory::SourceInventory;
-use super::{Diagnostic, DiagnosticLanguage, DiagnosticLocation, DiagnosticNote, DiagnosticSymbol};
+use super::{Diagnostic, DiagnosticFrame, DiagnosticFrameKind as Kind, DiagnosticLanguage, DiagnosticLocation, DiagnosticNote, DiagnosticSymbol};
 use crate::{CommandSpec, Stage};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -58,8 +58,104 @@ fn symbol_name(detail: &str) -> Option<String> {
     Some(name.into())
 }
 
+fn compiler_banner(text: &str) -> bool {
+    text.starts_with("An exception has occurred in the compiler")
+        || text.starts_with("An annotation processor threw an uncaught exception")
+        || text.contains("Fatal error compiling")
+}
+
+fn compiler_stack_line(text: &str) -> bool {
+    text.starts_with("at jdk.compiler/") || text.starts_with("at com.sun.tools.javac.")
+}
+
+fn exception_header(text: &str) -> bool {
+    let text = text.strip_prefix("Caused by: ").unwrap_or(text);
+    let name = text.split([':', ' ']).next().unwrap_or("");
+    name.contains('.') && (name.ends_with("Exception") || name.ends_with("Error")
+        || name.ends_with("Throwable"))
+}
+
+fn stack_frame(text: &str, inventory: &SourceInventory) -> Option<DiagnosticFrame> {
+    let body = text.strip_prefix("at ")?;
+    let (method, source) = body.rsplit_once('(')?;
+    let source = source.strip_suffix(')')?;
+    if method.is_empty() || method.contains(char::is_whitespace) { return None; }
+    let mut frame = DiagnosticFrame::unlocated(Kind::StackFrame, text);
+    if matches!(source, "Unknown Source" | "Native Method") {
+        return Some(frame);
+    }
+    let (file, line) = source.rsplit_once(':')
+        .and_then(|(file, line)| Some((file, Some(line.parse::<usize>().ok()?))))
+        .unwrap_or((source, None));
+    if file.is_empty() { return None; }
+    frame.reported_file = Some(file.into());
+    frame.line = line.filter(|line| *line > 0);
+    // A JVM frame commonly supplies only a basename. Do not bind a JDK
+    // Main.java to an unrelated local Main.java merely because it exists.
+    let path = Path::new(file);
+    if path.is_absolute() || path.components().count() > 1 {
+        frame.file = inventory.resolve(file);
+    } else {
+        let class = method.rsplit('/').next()?.rsplit_once('.')?.0;
+        if let Some((package, _)) = class.rsplit_once('.') {
+            let qualified = format!("{}/{}", package.replace('.', "/"), file);
+            frame.file = inventory.resolve(&qualified);
+        } else {
+            frame.file = inventory.resolve(file);
+        }
+    }
+    Some(frame)
+}
+
+/// Capture javac/annotation-processor crashes as independent diagnostics.
+/// Runtime application/test exceptions are not compiler failures.
+fn compiler_traces(stream: &str, inventory: &SourceInventory, stage: Stage) -> Vec<Diagnostic> {
+    let mut result = Vec::new();
+    let mut lines = stream.lines().map(clean).peekable();
+    while let Some(line) = lines.next() {
+        let header = unprefix(&line);
+        let mut compiler = compiler_banner(header);
+        if !compiler && !exception_header(header) { continue; }
+        let mut frames = Vec::new();
+        let mut rendered = line.clone();
+        let mut has_stack = false;
+        while let Some(next) = lines.peek() {
+            let detail = unprefix(next);
+            if let Some(frame) = stack_frame(detail, inventory) {
+                compiler |= compiler_stack_line(detail);
+                has_stack = true;
+                frames.push(frame);
+            } else if detail.starts_with("Caused by: ") || detail.starts_with("Suppressed: ")
+                || (detail.starts_with("... ") && detail.ends_with(" more"))
+                || (compiler && !has_stack && (exception_header(detail)
+                    || detail.starts_with("Consult the following stack trace")))
+            {
+                frames.push(DiagnosticFrame::unlocated(Kind::CompilerContext, detail));
+            } else if detail.is_empty() && !has_stack {
+                // javac may print a blank line after its crash banner.
+            } else {
+                break;
+            }
+            rendered.push('\n');
+            rendered.push_str(&lines.next().unwrap());
+        }
+        if !compiler || !has_stack { continue; }
+        result.push(Diagnostic {
+            stage, language: DiagnosticLanguage::Java, compiler: "javac".into(),
+            severity: "error".into(), code: None, message: header.into(),
+            file: None, line: None, column: None, locations: Vec::new(),
+            children: Vec::new(), backtrace: frames, dependencies: Default::default(),
+            symbols: Vec::new(), package_id: None, target: None, rendered: Some(rendered),
+        });
+    }
+    result
+}
+
 pub(crate) fn parse(command: &CommandSpec, cwd: &Path, stage: Stage, stdout: &str, stderr: &str) -> Vec<Diagnostic> {
-    if !stdout.lines().chain(stderr.lines()).any(|line| diagnostic_line(&clean(line)).is_some()) {
+    if !stdout.lines().chain(stderr.lines()).any(|line| {
+        let line = clean(line);
+        diagnostic_line(&line).is_some() || compiler_banner(unprefix(&line)) || compiler_stack_line(unprefix(&line))
+    }) {
         return Vec::new();
     }
     let inventory = SourceInventory::discover(cwd, &command.args, stdout, stderr);
@@ -88,7 +184,7 @@ pub(crate) fn parse(command: &CommandSpec, cwd: &Path, stage: Stage, stdout: &st
                         line_end: raw.line, column_end: raw.column.unwrap_or(0), primary: true,
                         label: None, suggested_replacement: None,
                     }],
-                    children: Vec::new(), dependencies: Default::default(), symbols: Vec::new(),
+                    children: Vec::new(), backtrace: Vec::new(), dependencies: Default::default(), symbols: Vec::new(),
                     package_id: None, target: None, rendered: Some(text),
                 });
             } else if let Some(index) = previous {
@@ -101,6 +197,7 @@ pub(crate) fn parse(command: &CommandSpec, cwd: &Path, stage: Stage, stdout: &st
                         diagnostic.symbols.push(DiagnosticSymbol { name, candidate_files: Vec::new() });
                     }
                     if !diagnostic.children.iter().any(|note| note.message == detail) {
+                        diagnostic.backtrace.push(DiagnosticFrame::unlocated(Kind::CompilerContext, detail));
                         diagnostic.children.push(DiagnosticNote {
                             severity: "note".into(), message: detail.into(), locations: Vec::new(), children: Vec::new(),
                         });
@@ -118,6 +215,13 @@ pub(crate) fn parse(command: &CommandSpec, cwd: &Path, stage: Stage, stdout: &st
                         result[index].locations[0].column_end = column;
                     }
                 }
+            }
+        }
+    }
+    for stream in [stdout, stderr] {
+        for trace in compiler_traces(stream, &inventory, stage) {
+            if !result.iter().any(|d| d.message == trace.message && d.backtrace == trace.backtrace) {
+                result.push(trace);
             }
         }
     }

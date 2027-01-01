@@ -158,6 +158,7 @@ pub(crate) fn execute_stage_with_output(
                     Vec::new()
                 };
                 if cpp_capture {
+                    diagnostics.extend(crate::diagnostics::cargo::compiler_panics(&command_cwd, stage, &stdout, &stderr));
                     diagnostics.extend(crate::diagnostics::cpp::parse(effective, &command_cwd, stage, &stdout, &stderr));
                     diagnostics.extend(crate::diagnostics::java::parse(effective, &command_cwd, stage, &stdout, &stderr));
                 }

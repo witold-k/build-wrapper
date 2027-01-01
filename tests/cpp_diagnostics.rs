@@ -75,6 +75,8 @@ exit 9"#);
         assert_eq!(diagnostic.line, Some(4));
         assert_eq!(diagnostic.column, Some(2));
         assert_eq!(diagnostic.children.len(), 1);
+        assert_eq!(diagnostic.backtrace.len(), 1);
+        assert_eq!(diagnostic.backtrace[0].file, Some(root.join("main.c")));
         assert_eq!(diagnostic.symbols.len(), 1);
         assert_eq!(diagnostic.symbols[0].name, "missing_symbol");
         assert_eq!(diagnostic.symbols[0].candidate_files, vec![root.join("include/one header.h")]);
@@ -158,6 +160,8 @@ printf '%s\n' '../src/Main.java:3: error: cannot find symbol' '      Wanted valu
         assert_eq!(diagnostic.file, Some(root.join("src/Main.java")));
         assert_eq!(diagnostic.line, Some(3));
         assert_eq!(diagnostic.column, Some(7));
+        assert_eq!(diagnostic.backtrace.len(), 2);
+        assert!(diagnostic.backtrace.iter().all(|frame| frame.file.is_none()));
         assert_eq!(diagnostic.symbols[0].name, "Wanted");
         assert_eq!(diagnostic.symbols[0].candidate_files, vec![root.join("custom/Wanted.java")]);
         assert_eq!(diagnostic.dependencies.scope, DependencyScope::File);

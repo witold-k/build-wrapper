@@ -127,6 +127,74 @@ notes. Unresolved or virtual relative paths have a null `file` and retain
 the compiler's original name in `locations[].reported_file`. Absolute paths
 reported by the compiler may refer to remapped or unavailable source files.
 
+#### Unified compiler backtrace
+
+Each diagnostic also exposes an ordered `backtrace` array, independent of
+the language and build backend. The primary error stays in the existing
+`message`, `file`, `line` and `column` fields; `locations`, `children`,
+`dependencies`, `symbols` and `rendered` remain available. For example, a
+C++ diagnostic may contain:
+
+```json
+{
+  "message": "request for member 'missing' in 'x'",
+  "file": "/project/include/inner.hpp",
+  "line": 1,
+  "column": 39,
+  "backtrace": [
+    {
+      "kind": "template_instantiation",
+      "message": "required from here",
+      "file": "/project/main.cpp",
+      "reported_file": "main.cpp",
+      "line": 2,
+      "column": 19
+    }
+  ]
+}
+```
+
+This is compiler-reported context, not a reconstructed call graph. Each frame
+has its own message, resolved filename, original reported filename and
+one-based line/column. Missing or unresolved information is represented by
+`null` (including notes without a source position); a symbol candidate is
+never substituted for a source location. An empty array means no recognized
+backtrace was reported. Older JSON reports without `backtrace` deserialize
+with an empty array.
+
+| Frame kind | Evidence |
+| --- | --- |
+| `macro_expansion` | Rust macro invocation spans, GCC/Clang expansion notes |
+| `macro_definition` | Rust macro definition spans, when supplied |
+| `template_instantiation` | GCC instantiation/required-from context and Clang instantiation notes |
+| `include` | GCC/Clang include stack |
+| `related_location` | Compiler-reported secondary locations and located notes |
+| `stack_frame` | Textual Rust compiler panic or Java compiler/annotation-processor stack frames |
+| `compiler_context` | Other compiler context and notes, including exception causes |
+
+Rust expansion frames follow the compiler's nested invocation chain, from
+inner to outer, with definition frames inserted beside the corresponding
+invocations. C/C++ prefix context and subsequent notes retain their
+reported order. Java compiler exceptions and Rust compiler panics with
+recognized stacks are independent diagnostics, not automatically associated
+with a previous unrelated error. Ordinary application/test panics and
+exceptions are not classified as compiler failures. Separate captured
+streams are parsed independently; the wrapper cannot recover ordering across
+streams or context omitted, truncated or interleaved by the build tool.
+Java stack frames often provide only a basename and line number; unresolved
+external/JDK frames keep the reported basename and a null resolved path.
+
+Retrieve only the unified diagnostics with:
+
+```sh
+build-wrapper --force --json --erroronly | jq '[.stages[].diagnostics[]?]'
+```
+
+No extra compiler runs, compiler flags for backtrace generation, source
+analysis, Tree-sitter dependency or runtime dependency are added to obtain
+these frames. The wrapper parses the information already emitted; live
+output and validation-cache behavior are unchanged.
+
 The shared `dependencies` object records scope, direct and transitive paths,
 and completeness. Rust compiler messages do not provide a file dependency
 graph. Existing dep-info records with an absolute, matching crate root may
@@ -1511,6 +1579,19 @@ successful builds and diagnostics from deliberately broken source files.
 | BitBake (standalone) | `bitbake` |
 | Conan 2 / CMake | `conan`, `cmake`, `c++` |
 | Rust / Cargo | `cargo`, `rustc`, `cargo clippy` |
+
+The unified backtrace end-to-end suite additionally compiles real nested
+Rust macros, C macros and C++ templates through the CLI, deliberately
+causing source-located errors. With javac installed, it compiles and runs a
+failing annotation processor to verify real compiler-stack frames. Fixture
+tests also cover Clang-style notes, unresolved filenames, distinct
+instantiation chains, legacy JSON compatibility and exclusion of runtime
+exceptions. The real-tool tests skip unavailable compilers unless
+`BUILD_WRAPPER_E2E_REQUIRED=1` is set.
+
+```sh
+cargo test --test compiler_backtrace -- --nocapture
+```
 
 Run all integration tests or select one build system:
 

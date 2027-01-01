@@ -3,7 +3,7 @@
 
 //! GCC/Clang-style diagnostics independent of the command that forwards them.
 use symbol_to_source_resolver::source_inventory::{SourceInventory, is_cpp_unit as is_unit, cpp_language as language};
-use super::{Diagnostic, DiagnosticLanguage, DiagnosticLocation, DiagnosticNote, DiagnosticSymbol};
+use super::{Diagnostic, DiagnosticFrame, DiagnosticFrameKind as Kind, DiagnosticLanguage, DiagnosticLocation, DiagnosticNote, DiagnosticSymbol};
 use crate::{CommandSpec, Stage};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -52,15 +52,21 @@ struct RawLocation<'a> {
     column: Option<usize>,
 }
 
-fn location(text: &str) -> Option<RawLocation<'_>> {
+fn reported_location(text: &str) -> Option<RawLocation<'_>> {
     let (prefix, number) = text.rsplit_once(':')?;
     let number = number.parse().ok()?;
     let (path, line, column) = match prefix.rsplit_once(':') {
         Some((path, line)) if line.parse::<usize>().is_ok() => (path, line.parse().ok()?, Some(number)),
         _ => (prefix, number, None),
     };
-    language(Path::new(path))?;
+    if path.is_empty() { return None; }
     Some(RawLocation { path, line, column })
+}
+
+fn location(text: &str) -> Option<RawLocation<'_>> {
+    let location = reported_location(text)?;
+    language(Path::new(location.path))?;
+    Some(location)
 }
 
 fn diagnostic_line(line: &str) -> Option<(RawLocation<'_>, &str, &str)> {
@@ -81,10 +87,22 @@ fn diagnostic_line(line: &str) -> Option<(RawLocation<'_>, &str, &str)> {
     None
 }
 
+// Clang sometimes reports macro notes in virtual/extensionless source files.
+fn extra_note(line: &str) -> Option<(RawLocation<'_>, &str, &str)> {
+    let (prefix, message) = unprefix(line).split_once(": note: ")?;
+    let raw = reported_location(prefix)?;
+    if Path::new(raw.path).extension().is_some_and(|ext| ext == "java" || ext == "rs") { return None; }
+    if raw.path.starts_with('<') || note_kind(message) != Kind::RelatedLocation {
+        Some((raw, "note", message))
+    } else {
+        None
+    }
+}
+
 fn include_line(line: &str) -> Option<RawLocation<'_>> {
     let line = unprefix(line);
     let path = line.strip_prefix("In file included from ").or_else(|| line.strip_prefix("from "))?;
-    location(path.trim_end_matches([':', ',']))
+    reported_location(path.trim_end_matches([':', ',']))
 }
 
 fn resolved(raw: &RawLocation<'_>, inventory: &SourceInventory, primary: bool) -> DiagnosticLocation {
@@ -99,6 +117,58 @@ fn resolved(raw: &RawLocation<'_>, inventory: &SourceInventory, primary: bool) -
         label: None,
         suggested_replacement: None,
     }
+}
+
+fn note_kind(message: &str) -> Kind {
+    if message.contains("expanded from macro") || message.contains("in expansion of macro")
+        || message.contains("expanded from here")
+    {
+        Kind::MacroExpansion
+    } else if message.contains("instantiation") || message.contains("required from")
+        || message.contains("required by substitution") || message.contains("requested here")
+        || message.contains("substitution of")
+    {
+        Kind::TemplateInstantiation
+    } else {
+        Kind::RelatedLocation
+    }
+}
+
+/// GCC emits a context prefix before the error, rather than a severity-tagged note.
+fn context_frame(line: &str, inventory: &SourceInventory) -> Option<DiagnosticFrame> {
+    let (prefix, message) = unprefix(line).split_once(": ")?;
+    let message = message.trim();
+    let kind = if ["In instantiation of", "In substitution of", "required from",
+        "recursively required from", "required by substitution", "in constexpr expansion"]
+        .iter().any(|marker| message.starts_with(marker))
+    {
+        Kind::TemplateInstantiation
+    } else if message.starts_with("in expansion of macro") {
+        Kind::MacroExpansion
+    } else if ["In function", "In member function", "In constructor", "In destructor",
+        "In lambda function", "At global scope"].iter().any(|marker| message.starts_with(marker))
+    {
+        Kind::CompilerContext
+    } else {
+        return None;
+    };
+    if let Some(raw) = reported_location(prefix) {
+        let location = resolved(&raw, inventory, false);
+        return Some(DiagnosticFrame::from_location(kind, message, &location));
+    }
+    // GCC's "file: In instantiation of ..." names a file but no position.
+    if language(Path::new(prefix)).is_none() && !prefix.contains(['/', '\\']) { return None; }
+    let mut frame = DiagnosticFrame::unlocated(kind, message);
+    frame.reported_file = Some(prefix.into());
+    frame.file = inventory.resolve(prefix);
+    Some(frame)
+}
+
+fn source_excerpt(line: &str) -> bool {
+    [line.trim(), unprefix(line)].iter().any(|text| {
+        text.is_empty() || text.starts_with(['|', '^', '~'])
+            || text.split_once('|').is_some_and(|(number, _)| number.trim().parse::<usize>().is_ok())
+    })
 }
 
 fn compiler(command: &CommandSpec, stdout: &str, stderr: &str) -> &'static str {
@@ -190,17 +260,26 @@ pub(crate) fn parse(command: &CommandSpec, cwd: &Path, stage: Stage, stdout: &st
     let compiler = compiler(command, stdout, stderr);
     let mut result = Vec::new();
     let mut units = Vec::<Option<PathBuf>>::new();
-    let mut seen = BTreeSet::new();
     for stream in [stdout, stderr] {
         let mut includes = Vec::new();
+        let mut pending = Vec::new();
         let mut previous: Option<usize> = None;
         for text in stream.lines() {
             let line = clean(text);
             if let Some(location) = include_line(&line) {
-                includes.push(resolved(&location, &inventory, false));
+                let location = resolved(&location, &inventory, false);
+                pending.push(DiagnosticFrame::from_location(Kind::Include, unprefix(&line), &location));
+                includes.push(location);
+                previous = None;
                 continue;
             }
-            let Some((raw, severity, message)) = diagnostic_line(&line) else {
+            let Some((raw, severity, message)) = diagnostic_line(&line)
+                .or_else(|| previous.and_then(|_| extra_note(&line))) else {
+                if let Some(frame) = context_frame(&line, &inventory) {
+                    pending.push(frame);
+                    previous = None;
+                    continue;
+                }
                 if let Some((message, reported)) = linker_message(&line) {
                     let file = reported.as_ref().and_then(|location| inventory.resolve(location.path));
                     let unit = file.as_ref().filter(|path| is_unit(path)).cloned();
@@ -208,17 +287,19 @@ pub(crate) fn parse(command: &CommandSpec, cwd: &Path, stage: Stage, stdout: &st
                     let line_number = reported.as_ref().map(|location| location.line).filter(|line| *line > 0);
                     let column = reported.as_ref().and_then(|location| location.column);
                     let locations = reported.as_ref().map(|location| resolved(location, &inventory, true)).into_iter().collect();
-                    if seen.insert((reported.as_ref().map(|location| location.path).unwrap_or_default().into(), line_number.unwrap_or(0), column, "error".into(), message.into(), unit.clone())) {
-                        previous = Some(result.len());
-                        units.push(unit);
-                        result.push(Diagnostic {
-                            stage, language: lang, compiler: "linker".into(), severity: "error".into(),
-                            code: None, message: message.into(), file, line: line_number, column,
-                            locations, children: Vec::new(), dependencies: Default::default(),
-                            symbols: Vec::new(), package_id: None, target: None, rendered: Some(line),
-                        });
-                    }
+                    previous = Some(result.len());
+                    units.push(unit);
+                    result.push(Diagnostic {
+                        stage, language: lang, compiler: "linker".into(), severity: "error".into(),
+                        code: None, message: message.into(), file, line: line_number, column,
+                        locations, children: Vec::new(), backtrace: std::mem::take(&mut pending), dependencies: Default::default(),
+                        symbols: Vec::new(), package_id: None, target: None, rendered: Some(line),
+                    });
                     includes.clear();
+                    pending.clear();
+                } else if !source_excerpt(&line) {
+                    // Do not associate a stale context with a later unrelated error.
+                    pending.clear();
                 }
                 continue;
             };
@@ -240,14 +321,11 @@ pub(crate) fn parse(command: &CommandSpec, cwd: &Path, stage: Stage, stdout: &st
                 && let Some(index) = previous
             {
                 let prior: &mut Diagnostic = &mut result[index];
+                prior.backtrace.append(&mut pending);
+                prior.backtrace.push(DiagnosticFrame::from_location(note_kind(message), message, &primary));
                 prior.children.push(DiagnosticNote {
                     severity: severity.into(), message: message.into(), locations, children: Vec::new(),
                 });
-                continue;
-            }
-            let identity = (primary.reported_file.clone(), raw.line, raw.column, severity.to_owned(), message.to_owned(), unit.clone());
-            if !seen.insert(identity) {
-                previous = None;
                 continue;
             }
             let mut lang = language(Path::new(raw.path)).unwrap();
@@ -262,11 +340,20 @@ pub(crate) fn parse(command: &CommandSpec, cwd: &Path, stage: Stage, stdout: &st
             result.push(Diagnostic {
                 stage, language: lang, compiler: compiler.into(), severity: severity.into(), code,
                 message: message.into(), file: primary.file, line: Some(raw.line), column: raw.column,
-                locations, children: Vec::new(), dependencies: Default::default(), symbols: Vec::new(), package_id: None,
+                locations, children: Vec::new(), backtrace: std::mem::take(&mut pending), dependencies: Default::default(), symbols: Vec::new(), package_id: None,
                 target: None, rendered: Some(line),
             });
         }
     }
+    // Deduplicate only complete diagnostics, after their notes and trace have
+    // arrived. The same template error can carry distinct instantiation chains.
+    let mut seen = BTreeSet::new();
+    let (mut result, units): (Vec<_>, Vec<_>) = result.into_iter().zip(units)
+        .filter(|(d, unit)| seen.insert((
+            d.locations.first().map(|location| location.reported_file.clone()),
+            d.line, d.column, d.severity.clone(), d.message.clone(), unit.clone(), d.backtrace.clone(),
+        )))
+        .unzip();
     let dependencies = inventory.cpp_dependencies(&units.iter().flatten().cloned().collect());
     for (diagnostic, unit) in result.iter_mut().zip(units) {
         if let Some(unit) = unit

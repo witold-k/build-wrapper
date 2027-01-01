@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use super::{Diagnostic, DiagnosticLanguage, DiagnosticLocation, DiagnosticNote, DiagnosticSymbol};
+use super::{Diagnostic, DiagnosticFrame, DiagnosticFrameKind as Kind, DiagnosticLanguage, DiagnosticLocation, DiagnosticNote, DiagnosticSymbol};
 use crate::{CommandSpec, Stage};
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -127,6 +127,15 @@ struct Span {
     is_primary: bool,
     label: Option<String>,
     suggested_replacement: Option<String>,
+    #[serde(default)]
+    expansion: Option<Box<Expansion>>,
+}
+
+#[derive(Deserialize)]
+struct Expansion {
+    span: Span,
+    macro_decl_name: String,
+    def_site_span: Option<Span>,
 }
 
 struct Context<'a> {
@@ -136,6 +145,43 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
+    fn frame(&self, kind: Kind, message: &str, span: &Span) -> DiagnosticFrame {
+        DiagnosticFrame {
+            kind, message: message.into(),
+            file: resolve_cargo_path(&span.file_name, self.cwd, self.manifest, self.target),
+            reported_file: Some(span.file_name.clone()),
+            line: (span.line_start > 0).then_some(span.line_start),
+            column: (span.column_start > 0).then_some(span.column_start),
+        }
+    }
+
+    fn expansion(&self, span: &Span, frames: &mut Vec<DiagnosticFrame>) {
+        let mut current = span;
+        while let Some(expansion) = &current.expansion {
+            frames.push(self.frame(Kind::MacroExpansion, &expansion.macro_decl_name, &expansion.span));
+            if let Some(definition) = &expansion.def_site_span {
+                frames.push(self.frame(Kind::MacroDefinition, &expansion.macro_decl_name, definition));
+            }
+            current = &expansion.span;
+        }
+    }
+
+    fn backtrace(&self, diagnostic: &RustcDiagnostic, child: bool, frames: &mut Vec<DiagnosticFrame>) {
+        if child && diagnostic.spans.is_empty() {
+            frames.push(DiagnosticFrame::unlocated(Kind::CompilerContext, &diagnostic.message));
+        }
+        for span in &diagnostic.spans {
+            if child || !span.is_primary {
+                frames.push(self.frame(Kind::RelatedLocation,
+                    span.label.as_deref().unwrap_or(&diagnostic.message), span));
+            }
+            self.expansion(span, frames);
+        }
+        for note in &diagnostic.children {
+            self.backtrace(note, true, frames);
+        }
+    }
+
     fn locations(&self, spans: Vec<Span>) -> Vec<DiagnosticLocation> {
         spans.into_iter().map(|span| DiagnosticLocation {
             file: resolve_cargo_path(&span.file_name, self.cwd, self.manifest, self.target),
@@ -177,6 +223,8 @@ pub(crate) fn parse(command: &CommandSpec, stdout: &str, cwd: &Path, stage: Stag
             manifest: message.manifest_path.as_deref(),
             target: message.target.as_ref().map(|t| t.src_path.as_path()),
         };
+        let mut backtrace = Vec::new();
+        context.backtrace(&diagnostic, false, &mut backtrace);
         let locations = context.locations(diagnostic.spans);
         let unit = message.target.as_ref().and_then(|target| resolve_cargo_target(&target.src_path));
         if let Some(unit) = &unit
@@ -198,6 +246,7 @@ pub(crate) fn parse(command: &CommandSpec, stdout: &str, cwd: &Path, stage: Stag
             column: primary.map(|location| location.column),
             locations,
             children: diagnostic.children.into_iter().map(|child| context.note(child)).collect(),
+            backtrace,
             // rustc's diagnostic events do not describe file dependencies.
             dependencies: Default::default(),
             symbols: Vec::new(),
@@ -207,6 +256,94 @@ pub(crate) fn parse(command: &CommandSpec, stdout: &str, cwd: &Path, stage: Stag
         })
     }).collect();
     enrich(command, cwd, stdout, &mut result, roots, units);
+    result
+}
+
+fn stack_position(source: &str) -> Option<(&str, usize, Option<usize>)> {
+    let (prefix, last) = source.trim_end_matches(':').rsplit_once(':')?;
+    let last = last.parse::<usize>().ok()?;
+    match prefix.rsplit_once(':') {
+        Some((file, row)) if row.parse::<usize>().is_ok() =>
+            Some((file, row.parse().ok()?, Some(last))),
+        _ => Some((prefix, last, None)),
+    }
+}
+
+/// Rust compiler panics can report a textual stack, separate from Cargo JSON.
+/// Require an explicit compiler-panic marker; ordinary Rust test panics are
+/// not compiler diagnostics.
+pub(crate) fn compiler_panics(cwd: &Path, stage: Stage, stdout: &str, stderr: &str) -> Vec<Diagnostic> {
+    let mut result = Vec::new();
+    for stream in [stdout, stderr] {
+        let mut lines = stream.lines().map(super::cpp::clean).peekable();
+        while let Some(line) = lines.next() {
+            let header = super::cpp::unprefix(&line);
+            if !(header.starts_with("thread 'rustc'") && header.contains("panicked at "))
+                && !header.starts_with("error: internal compiler error")
+            {
+                continue;
+            }
+            let mut rendered = line.clone();
+            let mut stack = false;
+            for _ in 0..8 {
+                let Some(next) = lines.peek() else { break; };
+                let text = super::cpp::unprefix(next);
+                if text.starts_with("stack backtrace:") {
+                    rendered.push('\n');
+                    rendered.push_str(&lines.next().unwrap());
+                    stack = true;
+                    break;
+                }
+                if text.starts_with("error:") || text.starts_with("thread ") || text.starts_with('{') {
+                    break;
+                }
+                rendered.push('\n');
+                rendered.push_str(&lines.next().unwrap());
+            }
+            if !stack { continue; }
+            let mut backtrace = Vec::<DiagnosticFrame>::new();
+            while let Some(next) = lines.peek() {
+                let text = super::cpp::unprefix(next);
+                if let Some((number, symbol)) = text.split_once(": ")
+                    && number.parse::<usize>().is_ok() && !symbol.is_empty()
+                {
+                    backtrace.push(DiagnosticFrame::unlocated(Kind::StackFrame, symbol));
+                } else if let Some(source) = text.strip_prefix("at ")
+                    && let Some(frame) = backtrace.last_mut()
+                    && frame.reported_file.is_none()
+                    && let Some((file, line, column)) = stack_position(source)
+                {
+                    frame.reported_file = Some(file.into());
+                    frame.file = resolve_cargo_path(file, cwd, None, None);
+                    frame.line = (line > 0).then_some(line);
+                    frame.column = column.filter(|column| *column > 0);
+                } else {
+                    break;
+                }
+                rendered.push('\n');
+                rendered.push_str(&lines.next().unwrap());
+            }
+            if backtrace.is_empty() || result.iter().any(|d: &Diagnostic| d.message == header && d.backtrace == backtrace) {
+                continue;
+            }
+            let position = header.split_once("panicked at ").and_then(|(_, site)| stack_position(site));
+            let locations: Vec<_> = position.into_iter().map(|(file, line, column)| DiagnosticLocation {
+                file: resolve_cargo_path(file, cwd, None, None), reported_file: file.into(),
+                line, column: column.unwrap_or(0), line_end: line, column_end: column.unwrap_or(0),
+                primary: true, label: None, suggested_replacement: None,
+            }).collect();
+            result.push(Diagnostic {
+                stage, language: DiagnosticLanguage::Rust, compiler: "rustc".into(),
+                severity: "error".into(), code: None, message: header.into(),
+                file: locations.first().and_then(|location| location.file.clone()),
+                line: position.map(|(_, line, _)| line).filter(|line| *line > 0),
+                column: position.and_then(|(_, _, column)| column).filter(|column| *column > 0),
+                locations,
+                children: Vec::new(), backtrace, dependencies: Default::default(),
+                symbols: Vec::new(), package_id: None, target: None, rendered: Some(rendered),
+            });
+        }
+    }
     result
 }
 
