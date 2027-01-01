@@ -1144,7 +1144,7 @@ Build-system dispatch + target resolution     bs/build_system.rs, bs/backend.rs
           v
 Pixi/native wrapping + release/prepare plan    bs/environment.rs, bs/command.rs
           |
-          +--> validation receipt lookup       bs/cache.rs
+          +--> validation receipt lookup       bs/cache/mod.rs, bs/cache/receipt.rs
           |          | hit
           |          +------> UpToDate report
           | miss / --force
@@ -1157,7 +1157,7 @@ Native subprocess                             process.rs
           v
 Structured stage report                       result.rs
           |
-          +--> successful stable receipt       bs/cache.rs
+          +--> successful stable receipt       bs/cache/receipt.rs
           +--> live/JSON reporting & clipboard cli/mod.rs, cli/mux/clipboard.rs, cli/mux/mux_system.rs
 
 Explicit CLI maintenance operations:
@@ -1176,7 +1176,11 @@ Explicit CLI maintenance operations:
 | `bs/{bitbake,cargo,cmake,conan,just,lake,make,maven,meson}.rs` | Backend-specific detection, commands, target directories, installation and clean policy |
 | `bs/environment.rs` / `bs/command.rs` | Executable/argument descriptions and Pixi/native environment binding |
 | `bs/blt.rs` | Deterministic, uncached library pipeline; optional stages, fail-fast execution |
-| `bs/cache.rs` | CLI freshness snapshot, per-project lock, atomic successful receipt, conservative invalidation |
+| `bs/cache/mod.rs` | CLI validation cache lifecycle, lookup and saving successful receipts |
+| `bs/cache/receipt.rs` | Receipt schema, executable identity, per-project locking, atomic persistence and invalidation |
+| `bs/cache/fingerprint.rs` / `bs/cache/environment.rs` | Input fingerprints, diagnostic differences, effective environment and toolchain probes |
+| `bs/cache/inventory.rs` / `bs/cache/outputs.rs` / `bs/cache/installation.rs` | Filesystem traversal, output and dependency snapshots, installed artifact evidence |
+| `bs/cache/backends/` | Native backend-specific cache evidence (Cargo, Conan, BitBake and Make) |
 | `bs/hash.rs` | Bounded sampled file fingerprints and SHA-256 aggregation |
 | `process.rs` / `result.rs` | Shell-free execution, live/captured output and stage/result types |
 | `cli/progress.rs` | Monotonic invocation-relative timestamps for wrapper status messages |

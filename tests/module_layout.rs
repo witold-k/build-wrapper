@@ -18,3 +18,21 @@ fn old_module_paths_remain_compatible_with_domain_modules() {
     let _: fn() = build_wrapper::cli::progress::init;
     let _: fn() = build_wrapper::progress::init;
 }
+
+#[test]
+fn cache_api_remains_available_at_both_paths() {
+    fn same_type<'a>(
+        cache: build_wrapper::bs::cache::ValidationCache<'a>,
+    ) -> build_wrapper::cache::ValidationCache<'a> {
+        cache
+    }
+    let _ = same_type;
+    let _: fn(&std::path::Path) -> Result<(), Box<dyn std::error::Error>> =
+        build_wrapper::cache::invalidate;
+    let _: fn(&std::path::Path) -> Result<(), Box<dyn std::error::Error>> =
+        build_wrapper::bs::cache::invalidate;
+    let _: fn(&std::path::Path, build_wrapper::BuildSystem, &std::path::Path)
+        -> Result<(), Box<dyn std::error::Error>> = build_wrapper::cache::invalidate_target;
+    let _: fn(&std::path::Path, build_wrapper::BuildSystem, &std::path::Path)
+        -> Result<(), Box<dyn std::error::Error>> = build_wrapper::bs::cache::invalidate_target;
+}
