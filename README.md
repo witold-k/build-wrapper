@@ -12,8 +12,8 @@ A deterministic **configure → build → lint → test** framework for Rust pro
 - Supports release validation followed by installation for Cargo, CMake, Meson and Conan, plus staged native installation for Autotools and Make.
 - Automatically runs commands inside a Pixi workspace when detected, independently of the build system.
 - Stops at the first failed stage; records skipped and unexecuted stages.
-- Optionally updates Git, Subversion, Mercurial, Bazaar or Pijul working copies before building.
-- Copies the active tmux, Zellij, rmux or psmux pane and scrollback to the desktop clipboard with `--cb`.
+- CLI convenience: optionally updates Git, Subversion, Mercurial, Bazaar or Pijul working copies before building.
+- CLI convenience: copies the active tmux, Zellij, rmux or psmux pane and scrollback to the desktop clipboard with `--cb`.
 - Supports **automatic**, **forced** and **disabled** configuration.
 - Supports **manual configure-only execution**, forwarding arguments to the underlying build system.
 - Exposes the same command profiles and execution results through the CLI and Rust API.
@@ -1088,14 +1088,25 @@ Commands are executed directly as `program` plus `args`. The process inherits th
 
 ## Architecture
 
-The CLI is orchestration; build-system profiles, execution-environment
-resolution, process execution and validation remain independent. Native
-commands are passed as executable plus argument vectors.
+The core is the deterministic build, lint and test library: build-system
+profiles (`src/bs/`), process execution, diagnostics and structured results.
+The CLI (`src/cli/`) orchestrates these components and adds optional
+convenience workflows:
+
+- `src/cli/vc/`: native version-control adapters for `--update`, `--latest`
+  and the Git source-cleanup part of `--mrproper`.
+- `src/cli/mux/`: terminal multiplexer capture and desktop clipboard
+  integration for `--cb` and `--cb-only`.
+
+Both are thin CLI convenience layers, not build-system backends or
+prerequisites for using `BltRunner`. They delegate to native tools rather
+than implementing version control or terminal multiplexing themselves.
+Native commands are passed as executable plus argument vectors.
 
 ```text
 CLI / recursive discovery                      cli/mod.rs
           |
-          +--> Git / VC update or latest       vc/vc_system.rs, vc/git_latest.rs
+          +--> Git / VC update or latest       cli/vc/vc_system.rs, cli/vc/git_latest.rs
           |    (host executable, before discovery)
           v
 Build-system dispatch + target resolution     bs/build_system.rs, bs/backend.rs
@@ -1117,11 +1128,11 @@ Native subprocess                             process.rs
 Structured stage report                       result.rs
           |
           +--> successful stable receipt       bs/cache.rs
-          +--> live/JSON reporting & clipboard cli/mod.rs, mux/clipboard.rs, mux/mux_system.rs
+          +--> live/JSON reporting & clipboard cli/mod.rs, cli/mux/clipboard.rs, cli/mux/mux_system.rs
 
-Independent destructive operations:
+Explicit CLI maintenance operations:
     --clean       bs/clean.rs (backend and guarded output removal)
-    --mrproper    bs/clean.rs + vc/git_mrproper.rs (Git source/submodule cleanup)
+    --mrproper    bs/clean.rs + cli/vc/git_mrproper.rs (Git source/submodule cleanup)
 ```
 
 | Module | Responsibility |
@@ -1139,9 +1150,10 @@ Independent destructive operations:
 | `bs/hash.rs` | Bounded sampled file fingerprints and SHA-256 aggregation |
 | `process.rs` / `result.rs` | Shell-free execution, live/captured output and stage/result types |
 | `cli/progress.rs` | Monotonic invocation-relative timestamps for wrapper status messages |
-| `vc/vc_system.rs` / `vc/git_latest.rs` | Native VC updates and Git remote branch selection |
-| `bs/clean.rs` / `vc/git_mrproper.rs` | Guarded output removal, native clean and explicit destructive source restore |
-| `mux/mux_system.rs` / `mux/clipboard.rs` | Multiplexer detection, capture and platform clipboard integration |
+| `cli/vc/vc_system.rs` / `cli/vc/git_latest.rs` | Optional CLI convenience: native VC updates and Git remote branch selection |
+| `bs/clean.rs` | Guarded build-output removal and native clean |
+| `cli/vc/git_mrproper.rs` | Optional CLI convenience: explicit destructive Git source restore |
+| `cli/mux/mux_system.rs` / `cli/mux/clipboard.rs` | Optional CLI convenience: multiplexer detection, capture and platform clipboard integration |
 
 Direct library use of `BltRunner` deliberately stays independent of persistent
 CLI state, so aiagents and other API consumers decide whether to reuse results.
@@ -1215,7 +1227,15 @@ Important API details:
 - `run_with_observer(...)` reports stages just before execution.
 - `run_setup = false` remains available for callers that handle setup separately, including the existing `aiagents` integration.
 - `process::execute` is available for direct command execution.
-- `VcSystem::detect(project)` resolves the nearest VC marker. `update_command(project, remote)` resolves the native update command; `update(project, remote, live)` executes it and returns an Update stage result. Library callers can update before detecting their build system.
+Optional CLI convenience helpers are available under `build_wrapper::cli::vc`
+and `build_wrapper::cli::mux`. For example,
+`cli::vc::vc_system::VcSystem` provides `detect(project)`,
+`update_command(project, remote)` and `update(project, remote, live)` for
+native repository updates. These helpers are separate from the core BLT API
+and are never invoked implicitly by `BltRunner`. The previous root module
+paths (`vc`, `mux`, `vc_system`, `git_latest`, `git_mrproper`,
+`mux_system`, `clipboard`) and root type exports (`VcSystem`, `MuxSystem`)
+remain compatibility re-exports.
 
 ## Integration with aiagents
 

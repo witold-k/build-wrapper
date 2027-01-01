@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
+//! Command-line orchestration and optional convenience integrations.
+
 mod args;
 mod cache_control;
 mod maintenance;
+pub mod mux;
 mod orchestrate;
 mod pipeline;
 mod plan;
 pub mod progress;
 mod recursive;
 mod report;
+pub mod vc;
 
-use crate::MuxSystem;
+use mux::mux_system::MuxSystem;
 
 /// CLI entry point; the binary owns the process exit code.
 pub fn run_cli() -> i32 {
@@ -63,7 +67,7 @@ pub fn run_cli() -> i32 {
             })
             .and_then(|mux| {
                 let text = mux.capture()?;
-                let backend = crate::clipboard::copy_with_backend(&text)?;
+                let backend = mux::clipboard::copy_with_backend(&text)?;
                 Ok((mux, backend, text.len()))
             });
         match result {

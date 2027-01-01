@@ -2,8 +2,9 @@
 // Copyright (c) 2026 Witold Kaminski
 
 //! Select a remote branch by tip committer date using host Git.
+use super::vc_system::git_revision;
 use crate::process::OutputMode;
-use crate::{CommandSpec, Stage, StageResult, StageStatus, process, vc_system::git_revision};
+use crate::{CommandSpec, Stage, StageResult, StageStatus, process};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::mpsc;
@@ -301,7 +302,7 @@ impl Latest<'_> {
                 let plan = match latest.plan_candidate(candidate, &initial) {
                     Ok(plan) => plan,
                     Err(error) => {
-                        latest.note(&crate::progress::line(format_args!(
+                        latest.note(&crate::cli::progress::line(format_args!(
                             "Provisional branch {}/{} deferred: {error}",
                             candidate.remote, candidate.branch
                         )));
@@ -309,14 +310,14 @@ impl Latest<'_> {
                         continue;
                     }
                 };
-                latest.note(&crate::progress::line(format_args!(
+                latest.note(&crate::cli::progress::line(format_args!(
                     "Provisional remote branch: {}/{}",
                     candidate.remote, candidate.branch
                 )));
                 match latest.apply_candidate(candidate, plan, &checkout) {
                     Ok(selected) => {
                         checkout = selected;
-                        latest.note(&crate::progress::line(format_args!(
+                        latest.note(&crate::cli::progress::line(format_args!(
                             "Provisional checkout: {}, Commit: {}",
                             checkout.branch, candidate.commit
                         )));
@@ -326,7 +327,7 @@ impl Latest<'_> {
                         // A rejected switch that left the checkout untouched
                         // need not prevent another safe provisional selection.
                         if latest.ensure_checkout(&checkout).is_ok() {
-                            latest.note(&crate::progress::line(format_args!(
+                            latest.note(&crate::cli::progress::line(format_args!(
                                 "Provisional checkout deferred: {error}"
                             )));
                             deferred.insert(candidate.reference.clone());
@@ -350,7 +351,7 @@ impl Latest<'_> {
         // provisional branch chosen according to network completion order.
         let candidate =
             newest(candidates.iter(), &initial).ok_or("no remote Git branches found")?;
-        self.note(&crate::progress::line(format_args!(
+        self.note(&crate::cli::progress::line(format_args!(
             "Latest remote branch: {}/{}",
             candidate.remote, candidate.branch
         )));
@@ -449,7 +450,7 @@ impl Latest<'_> {
                     &candidate.commit,
                 ])?;
             } else if local == checkout.branch {
-                self.note(&crate::progress::line(format_args!(
+                self.note(&crate::cli::progress::line(format_args!(
                     "Already at selected commit"
                 )));
             }
@@ -575,7 +576,7 @@ fn fetch_remote(project: &Path, mode: OutputMode, remote: &str, parallel: bool) 
     }
     args.extend(["--", remote, &refspec]);
     let command = CommandSpec::new("git").args(args);
-    let start = crate::progress::line(format_args!("Fetching remote: {remote}"));
+    let start = crate::cli::progress::line(format_args!("Fetching remote: {remote}"));
     if mode.is_live() {
         eprint!("{start}");
     }
@@ -585,7 +586,7 @@ fn fetch_remote(project: &Path, mode: OutputMode, remote: &str, parallel: bool) 
     } else {
         "Failed"
     };
-    let end = crate::progress::line(format_args!(
+    let end = crate::cli::progress::line(format_args!(
         "Fetch {remote}: {status} ({} ms)",
         stage.duration_ms
     ));
@@ -621,7 +622,7 @@ pub fn latest(project: &Path, live: bool) -> StageResult {
     latest_with_output(project, OutputMode::from_flags(!live, false))
 }
 pub fn latest_with_output(project: &Path, mode: OutputMode) -> StageResult {
-    crate::progress::init();
+    crate::cli::progress::init();
     let start = Instant::now();
     let mut latest = Latest {
         project,
@@ -652,9 +653,9 @@ pub fn latest_with_output(project: &Path, mode: OutputMode) -> StageResult {
     }
     let revision = match git_revision(latest.project) {
         Ok((branch, commit)) => {
-            crate::progress::line(format_args!("Branch: {branch}, Commit: {commit}"))
+            crate::cli::progress::line(format_args!("Branch: {branch}, Commit: {commit}"))
         }
-        Err(err) => crate::progress::line(format_args!("Git revision unavailable: {err}")),
+        Err(err) => crate::cli::progress::line(format_args!("Git revision unavailable: {err}")),
     };
     latest.note(&revision);
     latest.result.duration_ms = start.elapsed().as_millis();

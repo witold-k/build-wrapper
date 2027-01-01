@@ -124,7 +124,7 @@ impl VcSystem {
         remote: Option<&str>,
         mode: OutputMode,
     ) -> StageResult {
-        crate::progress::init();
+        crate::cli::progress::init();
         let start = Instant::now();
         let mut result = match self.update_command(project, remote) {
             Ok(command) => {
@@ -169,10 +169,10 @@ impl VcSystem {
         if self == Self::Git {
             let revision = match git_revision(project) {
                 Ok((branch, commit)) => {
-                    crate::progress::line(format_args!("Branch: {branch}, Commit: {commit}"))
+                    crate::cli::progress::line(format_args!("Branch: {branch}, Commit: {commit}"))
                 }
                 Err(error) => {
-                    crate::progress::line(format_args!("Git revision unavailable: {error}"))
+                    crate::cli::progress::line(format_args!("Git revision unavailable: {error}"))
                 }
             };
             if mode.is_live() {

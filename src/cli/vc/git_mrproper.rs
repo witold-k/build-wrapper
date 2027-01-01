@@ -32,7 +32,7 @@ pub fn mrproper(root: &Path, live: bool) -> StageResult {
     mrproper_with_output(root, OutputMode::from_flags(!live, false))
 }
 pub fn mrproper_with_output(root: &Path, mode: OutputMode) -> StageResult {
-    crate::progress::init();
+    crate::cli::progress::init();
     let start = Instant::now();
     let mut result = StageResult {
         stage: Stage::Mrproper,
@@ -45,7 +45,7 @@ pub fn mrproper_with_output(root: &Path, mode: OutputMode) -> StageResult {
         duration_ms: 0,
         error: None,
     };
-    let message = crate::progress::line(format_args!(
+    let message = crate::cli::progress::line(format_args!(
         "Destructive source cleanup: {}",
         root.display()
     ));

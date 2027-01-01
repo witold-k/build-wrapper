@@ -8,8 +8,6 @@
 
 pub mod bs;
 pub mod cli;
-pub mod mux;
-pub mod vc;
 
 pub mod diagnostics;
 pub mod process;
@@ -17,9 +15,9 @@ pub mod result;
 
 // Retain the former root module paths for existing library users.
 pub use bs::{blt, build_system, cache, clean, command, environment, hash};
-pub use cli::progress;
-pub use mux::{clipboard, mux_system};
-pub use vc::{git_latest, git_mrproper, vc_system};
+pub use cli::mux::{clipboard, mux_system};
+pub use cli::vc::{git_latest, git_mrproper, vc_system};
+pub use cli::{mux, progress, vc};
 
 pub use blt::{BltRunner, BuildError, SetupMode};
 pub use build_system::{BuildConfig, BuildSystem};

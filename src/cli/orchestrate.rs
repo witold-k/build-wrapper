@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Witold Kaminski
 
 use super::args::{ClipboardMode, Options};
+use super::mux::mux_system::MuxSystem;
 use super::{maintenance, pipeline, plan, recursive, report};
-use crate::MuxSystem;
 
 pub(super) fn run(
     mut options: Options,

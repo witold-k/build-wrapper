@@ -6,8 +6,9 @@ use super::cache_control::{invalidate_cache, invalidate_selected_cache};
 use super::plan::{recover_environment, resolve_environment};
 use super::progress;
 use super::report::{finish, print_stage_result};
+use super::vc::{git_latest, git_mrproper, vc_system::VcSystem};
 use crate::bs::project::select_target;
-use crate::{BuildSystem, RunReport, Stage, StageResult, StageStatus, VcSystem};
+use crate::{BuildSystem, RunReport, Stage, StageResult, StageStatus};
 
 pub(super) enum UpdateOutcome {
     NotRequested,
@@ -39,7 +40,7 @@ pub(super) fn update_project(options: &Options) -> Result<UpdateOutcome, String>
             progress::emit(format_args!("Version control: Git"));
             progress::emit(format_args!("Latest: Running"));
         }
-        crate::git_latest::latest_with_output(project, output_mode)
+        git_latest::latest_with_output(project, output_mode)
     } else {
         let remote = options.update.as_ref().expect("update or latest requested");
         let vc = match vc_system_name.as_deref() {
@@ -120,7 +121,7 @@ pub(super) fn clean_project(options: &Options) -> Result<bool, String> {
     let json = options.json();
     invalidate_cache(project);
     let root = if mrproper {
-        Some(crate::git_mrproper::repository_root(project)?)
+        Some(git_mrproper::repository_root(project)?)
     } else {
         None
     };
@@ -222,7 +223,7 @@ pub(super) fn clean_project(options: &Options) -> Result<bool, String> {
         if !json {
             progress::emit(format_args!("Mrproper: Running"));
         }
-        let stage = crate::git_mrproper::mrproper_with_output(&root, output_mode);
+        let stage = git_mrproper::mrproper_with_output(&root, output_mode);
         if !json {
             print_stage_result(&stage, &root);
         }
