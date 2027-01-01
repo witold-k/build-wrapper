@@ -275,7 +275,7 @@ pub fn clean_with_observer(
     // Before host deletion, confirm the selected tree is actually shared.
     if environment.is_container() {
         if system == BuildSystem::Bitbake {
-            let output = crate::cache::bitbake_output(project).map_err(|err| err.to_string())?;
+            let output = system.effective_output(project, target).map_err(|err| err.to_string())?;
             environment.validate_path(&output)?;
         } else {
             environment.validate_removal(&validate_target(project, target)?)?;
@@ -304,17 +304,7 @@ pub fn clean_with_observer(
     if live {
         observer(CleanProgress::Running);
     }
-    let mut result = StageResult {
-        stage: Stage::Clean,
-        status: StageStatus::Succeeded,
-        command: None,
-        exit_code: None,
-        stdout: String::new(),
-        stderr: String::new(),
-        diagnostics: Vec::new(),
-        duration_ms: 0,
-        error: None,
-    };
+    let mut result = StageResult::empty(Stage::Clean, StageStatus::Succeeded);
     if !needs_configuration && let Some(target) = &target {
         remove_output(project, target, live, &mut result, &mut observer);
     }

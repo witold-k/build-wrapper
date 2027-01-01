@@ -5,13 +5,13 @@
 
 use super::{Fallible, ValidationCache};
 use super::backends::cargo::cargo_output_tree;
-use super::backends::conan::{conan_inventory, conan_storage};
+use super::backends::conan::{conan_inventory, conan_storage, native_source_revision};
 use super::environment::{Env, home};
 use super::installation::installation;
 use super::inventory::{optional_tree, tree};
 use super::receipt::Snapshot;
 use crate::hash::Fingerprint as Hash;
-use crate::{BuildSystem, CommandSpec, process};
+use crate::BuildSystem;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -48,34 +48,6 @@ impl ValidationCache<'_> {
     pub(super) fn outputs(&self) -> Vec<PathBuf> {
         vec![self.target.clone()]
     }
-    // projectsetup acquires its pinned source during the Conan build, so
-    // fingerprint its Git metadata as output evidence, not pre-build input.
-    // The ordinary tree inventory deliberately excludes .git; a commit with
-    // identical files (including a submodule gitlink) must still invalidate
-    // a receipt. The source folder is shared with release-install builds.
-    fn native_conan_source_revision(&self, hash: &mut Hash) -> Fallible<()> {
-        let source = self.runner.project_dir.join("build/projectsetup-source");
-        if !source.join(".projectsetup-source-id").is_file() {
-            return Ok(());
-        }
-        hash.file(&source.join(".projectsetup-source-id"), true)?;
-        if source.join(".git").exists() {
-            hash.bytes(b"projectsetup native Git source");
-            for args in [
-                &["rev-parse", "HEAD"][..],
-                &["submodule", "status", "--recursive"][..],
-            ] {
-                let output =
-                    process::execute(&CommandSpec::new("git").args(args.iter().copied()), &source)?;
-                if !output.status.success() {
-                    return Err("cannot identify projectsetup native Git source revision".into());
-                }
-                hash.bytes(&output.stdout);
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn snapshot_with_inputs(
         &self,
         input: String,
@@ -98,7 +70,7 @@ impl ValidationCache<'_> {
             return Err("no output evidence".into());
         }
         if self.system == BuildSystem::Conan {
-            self.native_conan_source_revision(&mut output)?;
+            native_source_revision(&self.runner.project_dir, &mut output)?;
         }
         self.diagnostics.timing(
             started,

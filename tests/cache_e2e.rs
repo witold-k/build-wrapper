@@ -314,6 +314,25 @@ esac"#,
         assert_executed(f.run(&args));
         assert_hit(&f, &args, install);
 
+        // A cache bypass executes normally, retires the previous receipt,
+        // and does not publish a new one, even when combined with --force.
+        let mut bypass = forced.clone();
+        bypass.push("--no-cache");
+        let receipt = f.receipt();
+        assert_executed(f.run(&bypass));
+        assert!(!receipt.exists());
+        assert_executed(f.run(&bypass));
+        assert!(!receipt.exists());
+        assert_executed(f.run(&args));
+        assert_hit(&f, &args, install);
+        fs::write(f.root.join("fail"), "fail").unwrap();
+        let failed = report(f.command().args(&bypass).output().unwrap(), false);
+        assert!(failed.first_failure().is_some());
+        assert!(!receipt.exists());
+        fs::remove_file(f.root.join("fail")).unwrap();
+        assert_executed(f.run(&args));
+        assert_hit(&f, &args, install);
+
         // A failed forced run invalidates the previously valid receipt.
         fs::write(f.root.join("fail"), "fail").unwrap();
         let failed = report(f.command().args(&forced).output().unwrap(), false);
@@ -1797,4 +1816,42 @@ fn diagnostic_observer_preserves_the_input_fingerprint() {
     assert!(messages.lock().unwrap().iter().any(|message| {
         message.starts_with("Cache: Effective environment (")
     }));
+}
+
+#[test]
+fn no_cache_does_not_probe_fingerprints_or_create_state() {
+    let f = Fixture::new();
+    f.file("Cargo.toml", "[package]\nname='no-cache-stub'\nversion='0.1.0'\n");
+    f.tool("cargo", r#"
+echo "$1" >> "$CALLS"
+case "$1" in
+build) mkdir -p target; echo artifact > target/artifact;;
+clippy|test) ;;
+*) echo "unexpected cache probe: $1" >&2; exit 1;;
+esac"#);
+    f.tool("rustc", r#"echo rustc >> "$CALLS"; exit 1"#);
+    for extra in [vec![], vec!["--force"]] {
+        let output = f.command().args(["--target", "target", "--no-cache", "--debug"])
+            .args(extra).output().unwrap();
+        let debug = json_debug(&output);
+        assert!(debug.contains("Cache bypassed: --no-cache"), "{debug}");
+        assert!(!debug.contains("fingerprint"), "{debug}");
+        assert_executed(report(output, true));
+        assert!(!f.project.join("target/.build-wrapper-cache").exists());
+    }
+    assert_eq!(f.calls(), "build\nclippy\ntest\nbuild\nclippy\ntest\n");
+}
+
+#[test]
+fn recursive_no_cache_remains_uncached() {
+    let f = Fixture::new();
+    f.file("Makefile", "all:\n");
+    f.tool("make", r#"echo make >> "$CALLS"; mkdir -p build; echo artifact > build/artifact"#);
+    for _ in 0..2 {
+        let output = f.command().args(["--recursive", "--no-cache", "--debug"]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(json_debug(&output).contains("Cache bypassed: --no-cache"));
+        assert!(!f.project.join("build/.build-wrapper-cache").exists());
+    }
+    assert!(!f.calls().is_empty());
 }

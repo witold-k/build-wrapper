@@ -3,7 +3,7 @@
 
 use super::Backend;
 use super::make::{has_target, staged_install};
-use crate::{BuildCommands, BuildConfig, CommandSpec};
+use crate::{BuildCommands, BuildConfig, CommandSpec, SetupMode};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -96,6 +96,29 @@ impl Backend for Autotools {
 
     fn setup_marker(&self, target: &Path) -> Option<PathBuf> {
         Some(target.join("config.status"))
+    }
+
+    fn standalone_test(&self, config: &BuildConfig, test: Option<CommandSpec>) -> Result<Option<CommandSpec>, String> {
+        let target = config.project_dir.join(&config.target_dir);
+        Ok(if has_target(&target, "check") {
+            test
+        } else if has_target(&target, "test") {
+            Some(CommandSpec::new("make").args(["test"]).cwd(target))
+        } else {
+            test
+        })
+    }
+
+    fn prepare_target(&self, config: &BuildConfig, setup_mode: &mut SetupMode, configure_only: bool) -> Result<Option<CommandSpec>, String> {
+        prepare_target(&config.project_dir, &config.target_dir)?;
+        if *setup_mode != SetupMode::Never || configure_only {
+            // Reconfigure on a validation cache miss so flags/source changes
+            // cannot reuse an obsolete configure invocation.
+            *setup_mode = SetupMode::Always;
+            Ok(bootstrap(&config.project_dir))
+        } else {
+            Ok(None)
+        }
     }
 
     fn release_install(

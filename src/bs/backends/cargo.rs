@@ -78,6 +78,10 @@ impl Backend for Cargo {
         Ok(metadata.target_directory)
     }
 
+    fn install_builds(&self) -> bool {
+        true
+    }
+
     fn release_install(
         &self,
         _config: &BuildConfig,

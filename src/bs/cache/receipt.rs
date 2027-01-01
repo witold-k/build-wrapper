@@ -4,7 +4,6 @@
 //! Receipt schema, executable identity, atomic persistence, locking and invalidation.
 
 use super::{CACHE_DIR, Fallible};
-use super::backends::bitbake::bitbake_output;
 use super::outputs::normalize_output;
 use crate::hash::{Fingerprint as Hash, SampleCache, full_file_hash, hex_digest};
 use crate::{BuildSystem, Stage, StageStatus};
@@ -233,11 +232,7 @@ fn invalidate_dir(project: &Path, target: &Path) -> Fallible<()> {
 
 /// Invalidate the selected output, including external or isolated targets.
 pub fn invalidate_target(project: &Path, system: BuildSystem, target: &Path) -> Fallible<()> {
-    let target = if system == BuildSystem::Bitbake {
-        bitbake_output(project)?
-    } else {
-        project.join(target)
-    };
+    let target = system.effective_output(project, target)?;
     invalidate_dir(project, &normalize_output(&target)?)
 }
 

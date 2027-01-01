@@ -53,6 +53,20 @@ pub struct StageResult {
 }
 
 impl StageResult {
+    pub(crate) fn empty(stage: Stage, status: StageStatus) -> Self {
+        Self {
+            stage,
+            status,
+            command: None,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            diagnostics: Vec::new(),
+            duration_ms: 0,
+            error: None,
+        }
+    }
+
     pub fn succeeded(&self) -> bool {
         matches!(
             self.status,

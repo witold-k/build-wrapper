@@ -3,9 +3,10 @@
 
 //! Conan local cache scope and package evidence.
 
-use super::super::Fallible;
+use super::super::{CacheDiagnostics, Fallible};
+use super::super::fingerprint::InputDetails;
 use super::super::environment::{Env, conan_home, program_path};
-use super::super::inventory::inventory_tree;
+use super::super::inventory::{inventory_tree, optional_tree};
 use crate::hash::Fingerprint as Hash;
 use crate::{BltRunner, BuildSystem, CommandSpec, ExecutionEnvironment, process};
 use serde::Deserialize;
@@ -59,12 +60,11 @@ pub(in crate::bs::cache) fn conan_inventory(
         let args = if command.program == "conan" {
             &command.args[..]
         } else if matches!(environment, ExecutionEnvironment::Pixi { .. }) {
-            let separator = command.args.iter().position(|arg| arg == "--")
-                .ok_or("unrecognized Conan command")?;
-            if command.args.get(separator + 1).map(String::as_str) != Some("conan") {
+            let (program, start) = crate::environment::native_command(command);
+            if program != "conan" || start == 0 {
                 return Err("unrecognized Conan command".into());
             }
-            &command.args[separator + 2..]
+            &command.args[start..]
         } else {
             return Err("unrecognized Conan command".into());
         };
@@ -145,4 +145,68 @@ pub(in crate::bs::cache) fn conan_inventory(
         return Err("missing exact exported Conan package".into());
     }
     Ok((files, installed_files))
+}
+
+
+pub(in crate::bs::cache) fn configuration(hash: &mut Hash, values: &Env, details: &mut InputDetails, diagnostics: CacheDiagnostics<'_>) -> Fallible<()> {
+    let home = conan_home(values)?;
+    hash.exact_configuration(|hash| -> Fallible<()> {
+        for file in [
+            "global.conf",
+            "settings.yml",
+            "settings_user.yml",
+            "remotes.json",
+        ] {
+            hash.optional(&home.join(file), true)?;
+        }
+        optional_tree(hash, &home.join("profiles"), true)?;
+        Ok(())
+    })?;
+    details.checkpoint(diagnostics.enabled, "Conan configuration and profiles", hash);
+    // Extensions are executable inputs, not merely declarative data.
+    optional_tree(hash, &home.join("extensions"), true)?;
+    details.checkpoint(diagnostics.enabled, "Conan extensions", hash);
+    Ok(())
+}
+
+pub(in crate::bs::cache) fn exclude_outputs(project: &Path, target: &Path, excluded: &mut Vec<PathBuf>) {
+    // The default release build is nested inside the normal build
+    // directory. Neither that sibling build nor Conan's standard
+    // test_package output folders are source inputs.
+    let build = project.join("build");
+    if target.starts_with(&build) {
+        excluded.push(build);
+    }
+    if project.join("test_package/conanfile.py").is_file() {
+        excluded.push(project.join("test_package/build"));
+        excluded.push(project.join("test_package/generators"));
+    }
+}
+
+// projectsetup acquires its pinned source during the Conan build, so
+// fingerprint its Git metadata as output evidence, not pre-build input.
+// The ordinary tree inventory deliberately excludes .git; a commit with
+// identical files (including a submodule gitlink) must still invalidate
+// a receipt. The source folder is shared with release-install builds.
+pub(in crate::bs::cache) fn native_source_revision(project: &Path, hash: &mut Hash) -> Fallible<()> {
+    let source = project.join("build/projectsetup-source");
+    if !source.join(".projectsetup-source-id").is_file() {
+        return Ok(());
+    }
+    hash.file(&source.join(".projectsetup-source-id"), true)?;
+    if source.join(".git").exists() {
+        hash.bytes(b"projectsetup native Git source");
+        for args in [
+            &["rev-parse", "HEAD"][..],
+            &["submodule", "status", "--recursive"][..],
+        ] {
+            let output =
+                process::execute(&CommandSpec::new("git").args(args.iter().copied()), &source)?;
+            if !output.status.success() {
+                return Err("cannot identify projectsetup native Git source revision".into());
+            }
+            hash.bytes(&output.stdout);
+        }
+    }
+    Ok(())
 }

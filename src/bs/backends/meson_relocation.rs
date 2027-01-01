@@ -143,6 +143,22 @@ fn collect(project: &Path, dir: &Path, depth: usize, stale: &mut Vec<PathBuf>) {
     }
 }
 
+/// Native relocation recovery is only useful for a build that may configure.
+pub(crate) fn recover_before_build(
+    project: &Path,
+    system: BuildSystem,
+    target: &Path,
+    configure_only: bool,
+    setup_mode: crate::SetupMode,
+) -> Result<Vec<PathBuf>, String> {
+    if (configure_only && system != BuildSystem::Meson)
+        || (system == BuildSystem::Meson && setup_mode == crate::SetupMode::Never)
+    {
+        return Ok(Vec::new());
+    }
+    recover(project, system, target)
+}
+
 /// Remove verified stale configurations only, using the same protection
 /// against tracked files/source directories as an explicit clean. Never
 /// remove the old paths from Meson's metadata.

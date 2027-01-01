@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Witold Kaminski
 
 use super::Backend;
-use crate::{BuildCommands, CommandSpec};
+use crate::{BuildCommands, BuildConfig, CommandSpec};
 use std::path::Path;
 
 pub(in crate::bs) struct Just;
@@ -21,6 +21,10 @@ impl Backend for Just {
             build: Some(CommandSpec::new("just").args(["build"])),
             ..Default::default()
         }
+    }
+
+    fn standalone_test(&self, _config: &BuildConfig, _test: Option<CommandSpec>) -> Result<Option<CommandSpec>, String> {
+        Ok(Some(CommandSpec::new("just").args(["test"])))
     }
 
     fn clean_command(

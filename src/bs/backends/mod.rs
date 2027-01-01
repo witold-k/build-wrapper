@@ -15,12 +15,12 @@ pub(super) mod maven;
 pub(super) mod meson;
 pub(crate) mod meson_relocation;
 
-use crate::{BuildCommands, BuildConfig, CommandSpec, ExecutionEnvironment};
+use crate::{BuildCommands, BuildConfig, CommandSpec, ExecutionEnvironment, SetupMode};
 use std::path::{Path, PathBuf};
 
 /// Native build-system policy. BuildSystem owns selection and path normalization;
 /// the individual implementations own their commands and backend-specific rules.
-pub(super) trait Backend {
+pub(crate) trait Backend {
     fn detect(&self, dir: &Path) -> bool;
     fn default_target_dir(&self) -> &'static str;
     fn commands(&self, project: &Path, target: &Path) -> BuildCommands;
@@ -49,6 +49,33 @@ pub(super) trait Backend {
         _commands: &mut BuildCommands,
     ) -> Option<CommandSpec> {
         None
+    }
+
+    /// Optional standalone test policy; the native backend owns test selection.
+    fn standalone_test(&self, _config: &BuildConfig, test: Option<CommandSpec>) -> Result<Option<CommandSpec>, String> {
+        Ok(test)
+    }
+
+    /// Backend-local output preparation before release-command selection.
+    fn prepare_target(&self, _config: &BuildConfig, _setup_mode: &mut SetupMode, _configure_only: bool) -> Result<Option<CommandSpec>, String> {
+        Ok(None)
+    }
+
+    /// Adjust native setup and optional dependency preparation after release selection.
+    fn prepare_commands(&self, _config: &BuildConfig, _commands: &mut BuildCommands, _install: bool, _configure_only: bool, _setup_marker: Option<&Path>) -> Option<CommandSpec> {
+        None
+    }
+
+    fn needs_conan_bootstrap(&self, _configure_only: bool, _has_prepare: bool) -> bool {
+        false
+    }
+
+    fn install_builds(&self) -> bool {
+        false
+    }
+
+    fn validate_pipeline(&self, _project: &Path) -> Result<(), String> {
+        Ok(())
     }
 
     fn clean_command(

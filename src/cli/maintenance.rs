@@ -7,7 +7,7 @@ use super::plan::{recover_environment, resolve_environment};
 use super::progress;
 use super::report::{finish, print_stage_result};
 use super::vc::{git_latest, git_mrproper, vc_system::VcSystem};
-use crate::bs::project::select_target;
+use crate::bs::project::{select_build_target, select_target};
 use crate::{BuildSystem, RunReport, Stage, StageResult, StageStatus};
 
 pub(super) enum UpdateOutcome {
@@ -63,12 +63,9 @@ pub(super) fn update_project(options: &Options) -> Result<UpdateOutcome, String>
             .and_then(BuildSystem::parse)
             .or_else(|| BuildSystem::detect(project))
             && let Ok(environment) = resolve_environment(project, options)
-            && let Ok(mut selected) =
-                select_target(project, system, target.clone(), isolated, &environment)
+            && let Ok(selected) =
+                select_build_target(project, system, target.clone(), isolated, &environment, install)
         {
-            if install && system == BuildSystem::Conan && target.is_none() {
-                selected = selected.join("install-release");
-            }
             invalidate_selected_cache(project, system, &selected);
         }
         let mut report = RunReport {
@@ -79,17 +76,7 @@ pub(super) fn update_project(options: &Options) -> Result<UpdateOutcome, String>
             stages.push(Stage::Install);
         }
         for stage in stages {
-            let result = StageResult {
-                stage,
-                status: StageStatus::NotRun,
-                command: None,
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                diagnostics: Vec::new(),
-                duration_ms: 0,
-                error: None,
-            };
+            let result = StageResult::empty(stage, StageStatus::NotRun);
             if !json {
                 print_stage_result(&result, project);
             }
@@ -132,21 +119,13 @@ pub(super) fn clean_project(options: &Options) -> Result<bool, String> {
     {
         return Err("invalid --recipe RECIPE".into());
     }
-    if target.is_some()
-        && !matches!(
-            system,
-            Some(BuildSystem::Cargo | BuildSystem::Cmake | BuildSystem::Meson | BuildSystem::Conan | BuildSystem::Autotools)
-        )
+    if target.is_some() && !system.is_some_and(BuildSystem::supports_explicit_clean_target)
     {
         return Err(format!(
             "--target cannot relocate {system:?} outputs for cleaning"
         ));
     }
-    if isolated
-        && !matches!(
-            system,
-            Some(BuildSystem::Cargo | BuildSystem::Cmake | BuildSystem::Meson | BuildSystem::Autotools)
-        )
+    if isolated && !system.is_some_and(BuildSystem::supports_isolation)
     {
         return Err(format!(
             "isolated build directory is not supported for {system:?}"
@@ -193,15 +172,8 @@ pub(super) fn clean_project(options: &Options) -> Result<bool, String> {
         Ok(Some(result)) => stages.push(result),
         Ok(None) => {}
         Err(error) if mrproper && !explicit_output => stages.push(StageResult {
-            stage: Stage::Clean,
-            status: StageStatus::Failed,
-            command: None,
-            exit_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            diagnostics: Vec::new(),
-            duration_ms: 0,
             error: Some(error),
+            ..StageResult::empty(Stage::Clean, StageStatus::Failed)
         }),
         Err(error) => return Err(error),
     }

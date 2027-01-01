@@ -34,10 +34,14 @@ pub(super) fn execute(plan: &BuildPlan, options: &Options) -> Result<RunReport, 
             stages: vec![result],
         });
     }
-    if plan.environment.is_container() && options.debug {
-        progress::emit(format_args!("Cache bypassed: container environment"));
+    if options.debug {
+        if options.no_cache {
+            progress::emit(format_args!("Cache bypassed: --no-cache"));
+        } else if plan.environment.is_container() {
+            progress::emit(format_args!("Cache bypassed: container environment"));
+        }
     }
-    if !plan.environment.is_container()
+    if !options.no_cache && !plan.environment.is_container()
         && !runner.configure_only
         && let (Some(system), Some(target)) = (plan.system, plan.target.as_deref())
     {
@@ -155,16 +159,8 @@ fn run_cached_pipeline(
     cache
         .clear()
         .map_err(|err| format!("cannot invalidate validation receipt: {err}"))?;
-    // Conan profile checking/detection and lazy config initialization can
-    // change the effective local configuration before any build occurs.
-    // Take the authoritative baseline after these bootstrap stages, but
-    // before recipe exports, dependency preparation, setup or compilation.
-    let defer_conan_inputs = runner.profile_check.is_some()
-        && (system == BuildSystem::Conan || runner.prepare.is_some());
-    // Autoreconf may materialize configure, Makefile.in and helper scripts.
-    // Establish the source baseline after successful bootstrap, not before.
-    let defer_autotools_inputs = system == BuildSystem::Autotools && runner.prepare.is_some();
-    let mut before = if defer_conan_inputs || defer_autotools_inputs {
+    let baseline = cache.input_baseline();
+    let mut before = if baseline != crate::cache::InputBaseline::Immediate {
         None
     } else {
         Some(match before {
@@ -183,26 +179,8 @@ fn run_cached_pipeline(
         progress::emit(format_args!("Cache input unavailable: {err}"));
     }
     let report = run_pipeline_with(runner, &runner.project_dir, output_mode, |stage| {
-        if defer_conan_inputs
-            && before.is_none()
-            && !matches!(stage, Stage::ProfileCheck | Stage::ProfileDetect)
-        {
-            if diagnostics {
-                progress::emit(format_args!("Cache: Fingerprinting build inputs after Conan bootstrap"));
-            }
-            let input = cache.input_after_conan_bootstrap();
-            if let Err(err) = &input
-                && (!json || diagnostics)
-            {
-                progress::emit(format_args!("Cache input unavailable: {err}"));
-            }
-            before = Some(input);
-        }
-        if defer_autotools_inputs && before.is_none() && stage != Stage::Prepare {
-            if diagnostics {
-                progress::emit(format_args!("Cache: Fingerprinting build inputs after Autotools bootstrap"));
-            }
-            let input = cache.input_before();
+        if before.is_none() && baseline.ready(stage) {
+            let input = cache.input_after_bootstrap(baseline);
             if let Err(err) = &input && (!json || diagnostics) {
                 progress::emit(format_args!("Cache input unavailable: {err}"));
             }

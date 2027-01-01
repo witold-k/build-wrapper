@@ -74,7 +74,7 @@ impl Drop for OwnedContainer {
             "rm", "--force", "--volumes", "--", &self.id,
         ]);
         if let Err(error) = query(&command, &self.project) {
-            eprintln!("cannot remove temporary container {}: {error}", self.id);
+            crate::progress::emit(format_args!("cannot remove temporary container {}: {error}", self.id));
         }
     }
 }

@@ -627,17 +627,7 @@ pub fn latest_with_output(project: &Path, mode: OutputMode) -> StageResult {
     let mut latest = Latest {
         project,
         mode,
-        result: StageResult {
-            stage: Stage::Latest,
-            status: StageStatus::Succeeded,
-            command: None,
-            exit_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            diagnostics: Vec::new(),
-            duration_ms: 0,
-            error: None,
-        },
+        result: StageResult::empty(Stage::Latest, StageStatus::Succeeded),
     };
     let root = latest.query(&["rev-parse", "--show-toplevel"]);
     let selected = match &root {

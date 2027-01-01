@@ -15,8 +15,22 @@ pub(crate) fn select_target(
     let target = select_target_inner(project, system, explicit, isolated, environment)?;
     environment.validate_path(&project.join(&target))?;
     if environment.is_container() && system == BuildSystem::Bitbake {
-        let output = crate::cache::bitbake_output(project).map_err(|err| err.to_string())?;
+        let output = system.effective_output(project, &target).map_err(|err| err.to_string())?;
         environment.validate_path(&output)?;
+    }
+    Ok(target)
+}
+
+/// Same release directory selection for execution and maintenance invalidation.
+pub(crate) fn select_build_target(
+    project: &Path, system: BuildSystem, explicit: Option<PathBuf>, isolated: bool,
+    environment: &ExecutionEnvironment, install: bool,
+) -> Result<PathBuf, String> {
+    let is_explicit = explicit.is_some();
+    let selected = select_target(project, system, explicit, isolated, environment)?;
+    let target = system.release_target(selected.clone(), is_explicit, install);
+    if target != selected {
+        environment.validate_path(&project.join(&target))?;
     }
     Ok(target)
 }
@@ -31,10 +45,7 @@ fn select_target_inner(
     if let Some(target) = explicit {
         return Ok(target);
     }
-    let supported = matches!(
-        system,
-        BuildSystem::Cargo | BuildSystem::Cmake | BuildSystem::Meson | BuildSystem::Autotools
-    );
+    let supported = system.supports_isolation();
     if !supported && isolated {
         return Err(format!(
             "isolated build directory is not supported for {system:?}"

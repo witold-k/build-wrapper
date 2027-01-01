@@ -5,14 +5,14 @@
 
 use super::{Fallible, ValidationCache};
 use super::backends::cargo::cargo_inputs;
-use super::environment::{Env, cargo_home, conan_home, effective_env, env_path, home, program_path, tool_fingerprint};
+use super::environment::{Env, cargo_home, effective_env, env_path, home, program_path, tool_fingerprint};
 use super::inventory::{inventory_tree, optional_tree};
 use super::receipt::wrapper_identity;
 use crate::hash::Fingerprint as Hash;
 use crate::{BuildSystem, CommandSpec, ExecutionEnvironment, process};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Default)]
@@ -23,7 +23,7 @@ pub(super) struct InputDetails {
 }
 
 impl InputDetails {
-    fn checkpoint(&mut self, enabled: bool, label: &'static str, hash: &Hash) {
+    pub(in crate::bs::cache) fn checkpoint(&mut self, enabled: bool, label: &'static str, hash: &Hash) {
         if enabled {
             self.checkpoints.push((label, hash.checkpoint()));
         }
@@ -287,23 +287,7 @@ impl ValidationCache<'_> {
         }
         details.checkpoint(self.diagnostics.enabled, "Pixi package inventory", &hash);
         if matches!(self.system, BuildSystem::Conan | BuildSystem::Meson) {
-            let home = conan_home(&values)?;
-            hash.exact_configuration(|hash| -> Fallible<()> {
-                for file in [
-                    "global.conf",
-                    "settings.yml",
-                    "settings_user.yml",
-                    "remotes.json",
-                ] {
-                    hash.optional(&home.join(file), true)?;
-                }
-                optional_tree(hash, &home.join("profiles"), true)?;
-                Ok(())
-            })?;
-            details.checkpoint(self.diagnostics.enabled, "Conan configuration and profiles", &hash);
-            // Extensions are executable inputs, not merely declarative data.
-            optional_tree(&mut hash, &home.join("extensions"), true)?;
-            details.checkpoint(self.diagnostics.enabled, "Conan extensions", &hash);
+            super::backends::conan::configuration(&mut hash, &values, &mut details, self.diagnostics)?;
         }
         if self.system == BuildSystem::Maven {
             let home = home(&values)?.join(".m2");
@@ -313,54 +297,10 @@ impl ValidationCache<'_> {
         let mut excluded = self.outputs();
         excluded.extend(self.make_outputs.borrow().iter().map(|path| project.join(path)));
         if self.system == BuildSystem::Conan {
-            // The default release build is nested inside the normal build
-            // directory. Neither that sibling build nor Conan's standard
-            // test_package output folders are source inputs.
-            let build = project.join("build");
-            if self.target.starts_with(&build) {
-                excluded.push(build);
-            }
-            if project.join("test_package/conanfile.py").is_file() {
-                excluded.push(project.join("test_package/build"));
-                excluded.push(project.join("test_package/generators"));
-            }
+            super::backends::conan::exclude_outputs(project, &self.target, &mut excluded);
         }
         if self.system == BuildSystem::Bitbake {
-            // Layer paths are provided by the initialized configuration. The
-            // usual build caches are output, not source.
-            for path in [
-                "cache",
-                "sstate-cache",
-                "downloads",
-                "bitbake.sock",
-                "bitbake.lock",
-                "bitbake-cookerdaemon.log",
-                "bitbake-server.log",
-            ] {
-                excluded.push(project.join(path));
-            }
-            let text = fs::read_to_string(project.join("conf/bblayers.conf"))?;
-            // Resolve simple literal layer paths; dynamic expressions are
-            // not reliably enumerable without running BitBake itself.
-            for part in text.split_whitespace() {
-                let value = part.trim_matches(|c| matches!(c, '"' | '\'' | '\\'));
-                if value.starts_with('/') || value.starts_with("../") || value.starts_with("./") {
-                    let path = project.join(value);
-                    if !path.is_dir() {
-                        return Err("unresolved literal BitBake layer path".into());
-                    }
-                    roots.insert(path.canonicalize()?);
-                } else if value.contains("${") && !value.contains("${TOPDIR}") {
-                    return Err("dynamic BitBake layer path".into());
-                } else if value.starts_with("${TOPDIR}") {
-                    let path = value.replace("${TOPDIR}", &project.to_string_lossy());
-                    if Path::new(&path).is_dir() {
-                        roots.insert(PathBuf::from(path).canonicalize()?);
-                    } else {
-                        return Err("unresolved BitBake layer".into());
-                    }
-                }
-            }
+            super::backends::bitbake::source_roots(project, &mut roots, &mut excluded)?;
         }
         details.checkpoint(self.diagnostics.enabled, "configuration and environment inventories", &hash);
         self.diagnostics.timing(

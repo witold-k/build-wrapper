@@ -70,6 +70,10 @@ impl Backend for Make {
         }
     }
 
+    fn standalone_test(&self, _config: &BuildConfig, test: Option<CommandSpec>) -> Result<Option<CommandSpec>, String> {
+        Ok(test.or_else(|| Some(CommandSpec::new("make").args(["test"]))))
+    }
+
     fn release_install(
         &self,
         config: &BuildConfig,

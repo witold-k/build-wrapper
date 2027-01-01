@@ -155,15 +155,8 @@ impl VcSystem {
                 }
             }
             Err(error) => StageResult {
-                stage: Stage::Update,
-                status: StageStatus::Failed,
-                command: None,
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                diagnostics: Vec::new(),
-                duration_ms: 0,
                 error: Some(error),
+                ..StageResult::empty(Stage::Update, StageStatus::Failed)
             },
         };
         if self == Self::Git {

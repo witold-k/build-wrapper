@@ -126,6 +126,10 @@ OPTIONS:
     --force
         Ignore any successful validation receipt and execute the full pipeline.
 
+    --no-cache
+        Execute the pipeline without validation fingerprinting or saving a receipt.
+        Previous selected receipts are invalidated; native incremental builds remain enabled.
+
     --install
         Validate in release mode and install on success without a separate redundant build.
         Supported: Autotools, Cargo, CMake, Meson, Conan, Make.
@@ -146,7 +150,7 @@ OPTIONS:
         Recursive mode emits one aggregate report.
 
 RECURSIVE MODE:
-    Supports --test, --isolated, --force, --setup, --no-setup, --environment, --pixi-env, --container, --image, --map-source, --i,FLAG, --debug and --json.
+    Supports --test, --isolated, --force, --no-cache, --setup, --no-setup, --environment, --pixi-env, --container, --image, --map-source, --i,FLAG, --debug and --json.
     Single-project overrides and --configure are not supported.
     Skips .products, .git, .lake, .pixi, target, build, node_modules,
     .build-wrapper-cache and directory symlinks.
@@ -211,6 +215,7 @@ pub(super) struct Options {
     pub(super) configure_only: bool,
     pub(super) install: bool,
     pub(super) force: bool,
+    pub(super) no_cache: bool,
     pub(super) clean: bool,
     pub(super) mrproper: bool,
     pub(super) output_mode: OutputMode,
@@ -247,6 +252,7 @@ impl Options {
         let mut configure_only = false;
         let mut install = false;
         let mut force = false;
+        let mut no_cache = false;
         let mut clean = false;
         let mut mrproper = false;
         let mut json = false;
@@ -371,6 +377,7 @@ impl Options {
                 "--configure" => configure_only = true,
                 "--install" => install = true,
                 "--force" => force = true,
+                "--no-cache" => no_cache = true,
                 "--clean" => clean = true,
                 "--mrproper" => mrproper = true,
                 "--" if configure_only => {
@@ -399,6 +406,7 @@ impl Options {
             && (configure_only
                 || install
                 || force
+                || no_cache
                 || recursive.is_some()
                 || command_file.is_some()
                 || update.is_some()
@@ -482,6 +490,7 @@ impl Options {
             configure_only,
             install,
             force,
+            no_cache,
             clean,
             mrproper,
             output_mode,
@@ -506,7 +515,7 @@ impl Options {
             || !self.build_targets.is_empty()
             || self.test_task.is_some()
         {
-            return Err("--recursive supports automatic detection, --test, --isolated, --force, --setup, --environment, --pixi-env, --container, --image, --map-source, --i,FLAG, --erroronly and --json only".to_owned());
+            return Err("--recursive supports automatic detection, --test, --isolated, --force, --no-cache, --setup, --environment, --pixi-env, --container, --image, --map-source, --i,FLAG, --erroronly and --json only".to_owned());
         }
         Ok(())
     }

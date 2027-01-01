@@ -6,7 +6,6 @@ use crate::process::{self, OutputMode};
 use crate::result::{RunReport, Stage, StageResult, StageStatus};
 use std::error::Error;
 use std::fmt;
-use std::fs;
 use std::path::PathBuf;
 
 #[derive(Debug)]
@@ -149,15 +148,8 @@ impl BltRunner {
         for (stage, command) in stages {
             let result = if failed {
                 StageResult {
-                    stage,
-                    status: StageStatus::NotRun,
                     command: command.cloned(),
-                    exit_code: None,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    diagnostics: Vec::new(),
-                    duration_ms: 0,
-                    error: None,
+                    ..StageResult::empty(stage, StageStatus::NotRun)
                 }
             } else if stage == Stage::ProfileDetect && default_profile_exists {
                 Self::skipped(stage)
@@ -181,7 +173,7 @@ impl BltRunner {
                                 OutputMode::Capture,
                             );
                             if result.succeeded() {
-                                match profile_exists(&result.stdout) {
+                                match super::backends::conan::profile_exists(&result.stdout) {
                                     Ok(exists) => default_profile_exists = exists,
                                     Err(error) => {
                                         result.status = StageStatus::Failed;
@@ -207,15 +199,9 @@ impl BltRunner {
                     }
                     Ok(false) => Self::skipped(stage),
                     Err(error) => StageResult {
-                        stage,
-                        status: StageStatus::Failed,
                         command: Some(command.clone()),
-                        exit_code: None,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        diagnostics: Vec::new(),
-                        duration_ms: 0,
                         error: Some(error),
+                        ..StageResult::empty(stage, StageStatus::Failed)
                     },
                 }
             } else {
@@ -270,17 +256,7 @@ impl BltRunner {
     }
 
     fn skipped(stage: Stage) -> StageResult {
-        StageResult {
-            stage,
-            status: StageStatus::Skipped,
-            command: None,
-            exit_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            diagnostics: Vec::new(),
-            duration_ms: 0,
-            error: None,
-        }
+        StageResult::empty(stage, StageStatus::Skipped)
     }
 
     pub(crate) fn command_enabled(&self, cmd: &CommandSpec) -> Result<bool, String> {
@@ -296,47 +272,6 @@ impl BltRunner {
                 return Ok(false);
             }
         }
-        if let Some(inventory) = &cmd.when_meson_tests {
-            let path = self.project_dir.join(inventory);
-            // If Conan did not configure a Meson build, no Meson test stage
-            // exists. An existing but invalid inventory is an error.
-            let contents = match fs::read(&path) {
-                Ok(contents) => contents,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(err) => {
-                    return Err(format!("cannot read Meson tests {}: {err}", path.display()));
-                }
-            };
-            let tests: Vec<serde_json::Value> = serde_json::from_slice(&contents)
-                .map_err(|err| format!("invalid Meson tests {}: {err}", path.display()))?;
-            if tests.is_empty() {
-                return Ok(false);
-            }
-        }
-        let Some(condition) = &cmd.when_meson_target else {
-            return Ok(true);
-        };
-        // Read after build, not during profile resolution: configuration may
-        // have just been created or regenerated, or options may have changed.
-        let path = self.project_dir.join(&condition.introspection);
-        let contents = fs::read(&path)
-            .map_err(|err| format!("cannot read Meson targets {}: {err}", path.display()))?;
-        #[derive(serde::Deserialize)]
-        struct Target {
-            name: String,
-        }
-        let targets: Vec<Target> = serde_json::from_slice(&contents)
-            .map_err(|err| format!("invalid Meson targets {}: {err}", path.display()))?;
-        Ok(targets.iter().any(|target| target.name == condition.name))
+        super::backends::meson::command_enabled(&self.project_dir, cmd)
     }
-}
-
-// Conan 2 returns a JSON list of profile names (some versions wrap it).
-fn profile_exists(output: &str) -> Result<bool, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(output).map_err(|err| format!("invalid Conan profile list: {err}"))?;
-    let profiles = value.get("profiles").unwrap_or(&value);
-    let profiles: Vec<String> = serde_json::from_value(profiles.clone())
-        .map_err(|err| format!("invalid Conan profile list: {err}"))?;
-    Ok(profiles.iter().any(|name| name == "default"))
 }

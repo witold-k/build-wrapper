@@ -153,15 +153,10 @@ pub(crate) fn execute_stage_with_output(
             error: None,
         },
         Err(err) => StageResult {
-            stage,
-            status: StageStatus::Failed,
             command: Some(effective.clone()),
-            exit_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            diagnostics: Vec::new(),
             duration_ms,
             error: Some(err.to_string()),
+            ..StageResult::empty(stage, StageStatus::Failed)
         },
     }
 }

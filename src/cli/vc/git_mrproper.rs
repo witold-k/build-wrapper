@@ -34,17 +34,7 @@ pub fn mrproper(root: &Path, live: bool) -> StageResult {
 pub fn mrproper_with_output(root: &Path, mode: OutputMode) -> StageResult {
     crate::cli::progress::init();
     let start = Instant::now();
-    let mut result = StageResult {
-        stage: Stage::Mrproper,
-        status: StageStatus::Succeeded,
-        command: None,
-        exit_code: None,
-        stdout: String::new(),
-        stderr: String::new(),
-        diagnostics: Vec::new(),
-        duration_ms: 0,
-        error: None,
-    };
+    let mut result = StageResult::empty(Stage::Mrproper, StageStatus::Succeeded);
     let message = crate::cli::progress::line(format_args!(
         "Destructive source cleanup: {}",
         root.display()

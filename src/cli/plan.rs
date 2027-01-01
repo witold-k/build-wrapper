@@ -5,9 +5,9 @@ use super::args::Options;
 use super::cache_control::{invalidate_cache, invalidate_selected_cache};
 use super::progress;
 use super::report::print_build_system;
-use crate::bs::backends::conan::{conan_bootstrap, conan_meson_prepare};
+use crate::bs::backends::conan::conan_bootstrap;
 use crate::bs::install::release_install;
-use crate::bs::project::select_target;
+use crate::bs::project::{select_build_target, select_target};
 use crate::{
     BltRunner, BuildCommands, BuildConfig, BuildSystem, EnvironmentMode, ExecutionEnvironment,
     SetupMode,
@@ -104,41 +104,21 @@ fn prepare_project(
                 .ok_or("cannot detect build system; use --system or --commands")?,
         };
         detected_system = Some(system);
-        if system == BuildSystem::Bitbake && target.is_some() {
-            return Err(
-                "BitBake uses its initialized build directory; use --project instead of --target"
-                    .to_owned(),
-            );
+        system.validate_build_target(target.is_some())?;
+        if !recursive && !options.test_only && !configure_only {
+            system.backend().validate_pipeline(project)?;
         }
-        if !recursive
-            && system == BuildSystem::Conan
-            && !options.test_only
-            && !configure_only
-            && !project.join("conanfile.py").is_file()
-        {
-            return Err("Conan builds require conanfile.py; for conanfile.txt use --configure or provide a native build via --commands".to_owned());
-        }
-        // Keep Conan release packaging separate from an existing debug build.
-        let release_target = install && system == BuildSystem::Conan && target.is_none();
-        let mut target = select_target(project, system, target, isolated, &environment)?;
-        if release_target {
-            target = target.join("install-release");
-            environment.validate_path(&project.join(&target))?;
-        }
+        let target = select_build_target(project, system, target, isolated, &environment, install)?;
         if environment.is_container() && !options.test_only {
             // Container-local state is not represented by host validation receipts.
             // Remove an old receipt before any mutating preparation or command.
             crate::cache::invalidate_target(project, system, &target)
                 .map_err(|err| format!("cannot invalidate selected validation receipt: {err}"))?;
         }
-        if !environment.is_container()
-            && !options.test_only
-            && (!configure_only || system == BuildSystem::Meson)
-            && (system != BuildSystem::Meson || setup_mode != SetupMode::Never)
-        {
-            relocated |= recover_meson_build(project, system, &target)?;
+        if !environment.is_container() && !options.test_only {
+            relocated |= recover_meson_build(project, system, &target, configure_only, setup_mode)?;
         }
-        if !environment.is_container() && (configure_only || relocated) {
+        if !environment.is_container() && (configure_only || relocated || (options.no_cache && !options.test_only)) {
             invalidate_selected_cache(project, system, &target);
         }
         cache_target = Some(target.clone());
@@ -157,56 +137,20 @@ fn prepare_project(
         if options.test_only {
             return test_plan(system, &config, commands, environment);
         }
-        if system == BuildSystem::Autotools {
-            crate::bs::backends::autotools::prepare_target(project, &config.target_dir)?;
-            if setup_mode != SetupMode::Never || configure_only {
-                prepare_command = crate::bs::backends::autotools::bootstrap(project);
-                // Reconfigure on a validation cache miss so flags/source
-                // changes cannot reuse an obsolete configure invocation.
-                setup_mode = SetupMode::Always;
-            }
-        }
+        prepare_command = system.backend().prepare_target(&config, &mut setup_mode, configure_only)?;
         if install {
             install_command =
                 Some(environment.wrap_command(release_install(system, &config, &mut commands)?)?);
             setup_mode = SetupMode::Always;
         }
-        if let Some((mut prepare, native_file)) =
-            conan_meson_prepare(project, system, &config.target_dir)
-        {
-            if install {
-                prepare
-                    .args
-                    .extend(["-s:h".into(), "build_type=Release".into()]);
-            }
-            commands
-                .setup
-                .as_mut()
-                .expect("Meson always has setup")
-                .args
-                .extend([
-                    "--native-file".into(),
-                    native_file.to_string_lossy().into_owned(),
-                ]);
+        if let Some(prepare) = system.backend().prepare_commands(
+            &config, &mut commands, install, configure_only, setup_marker.as_deref(),
+        ) {
             prepare_command = Some(prepare);
-        }
-        if system == BuildSystem::Meson
-            && configure_only
-            && setup_marker.as_ref().is_some_and(|marker| marker.is_file())
-        {
-            let setup = commands.setup.as_mut().expect("Meson always has setup");
-            if !setup
-                .args
-                .iter()
-                .any(|arg| arg == "--reconfigure" || arg == "--wipe")
-            {
-                setup.args.push("--reconfigure".into());
-            }
         }
         commands
     };
-    let needs_bootstrap = (detected_system == Some(BuildSystem::Meson) && prepare_command.is_some())
-        || (!configure_only && detected_system == Some(BuildSystem::Conan));
+    let needs_bootstrap = detected_system.is_some_and(|system| system.backend().needs_conan_bootstrap(configure_only, prepare_command.is_some()));
     // Preserve the established probe order: recursive preparation wraps its
     // commands before running Conan bootstrap; single-project preparation
     // runs bootstrap before wrapping build and preparation commands.
@@ -233,7 +177,7 @@ fn prepare_project(
     runner.prepare = prepare_command;
     runner.configure_only = configure_only;
     runner.install = install_command;
-    runner.install_builds = install && detected_system == Some(BuildSystem::Cargo);
+    runner.install_builds = install && detected_system.is_some_and(|system| system.backend().install_builds());
     if let Some(bootstrap) = bootstrap {
         bootstrap.apply(&mut runner);
     }
@@ -259,31 +203,8 @@ fn test_plan(
     mut commands: BuildCommands,
     environment: ExecutionEnvironment,
 ) -> Result<BuildPlan, String> {
-    use crate::CommandSpec;
-
     let project = &config.project_dir;
-    commands.test = match system {
-        BuildSystem::Conan => Some(crate::bs::backends::conan::native_test(project, &config.target_dir)?),
-        BuildSystem::Make => commands.test.or_else(|| Some(CommandSpec::new("make").args(["test"]))),
-        BuildSystem::Autotools => {
-            let target = project.join(&config.target_dir);
-            if crate::bs::backends::make::has_target(&target, "check") {
-                commands.test
-            } else if crate::bs::backends::make::has_target(&target, "test") {
-                Some(CommandSpec::new("make").args(["test"]).cwd(target))
-            } else {
-                commands.test
-            }
-        }
-        BuildSystem::Just => Some(CommandSpec::new("just").args(["test"])),
-        BuildSystem::Lake => Some(CommandSpec::new("lake").args(["test"])),
-        _ => commands.test,
-    };
-    if let Some(test) = &mut commands.test
-        && test.program == "ctest"
-    {
-        test.args.push("--no-tests=error".into());
-    }
+    commands.test = system.backend().standalone_test(config, commands.test)?;
     Ok(BuildPlan {
         runner: BltRunner::new(project, environment.wrap(commands)?),
         system: Some(system),
@@ -357,8 +278,12 @@ pub(super) fn recover_environment(
     Ok(true)
 }
 
-fn recover_meson_build(project: &Path, system: BuildSystem, target: &Path) -> Result<bool, String> {
-    let removed = crate::bs::backends::meson_relocation::recover(project, system, target)?;
+fn recover_meson_build(
+    project: &Path, system: BuildSystem, target: &Path, configure_only: bool, setup_mode: SetupMode,
+) -> Result<bool, String> {
+    let removed = crate::bs::backends::meson_relocation::recover_before_build(
+        project, system, target, configure_only, setup_mode,
+    )?;
     for path in &removed {
         progress::emit(format_args!(
             "Meson: Removed relocated build directory {}; recreating on next setup",

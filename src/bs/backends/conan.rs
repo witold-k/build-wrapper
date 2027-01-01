@@ -62,6 +62,23 @@ impl Backend for Conan {
         }
     }
 
+    fn standalone_test(&self, config: &BuildConfig, _test: Option<CommandSpec>) -> Result<Option<CommandSpec>, String> {
+        let test = native_test(&config.project_dir, &config.target_dir)?;
+        Ok(Some(if test.program == "ctest" { super::cmake::require_tests(test) } else { test }))
+    }
+
+    fn needs_conan_bootstrap(&self, configure_only: bool, _has_prepare: bool) -> bool {
+        !configure_only
+    }
+
+    fn validate_pipeline(&self, project: &Path) -> Result<(), String> {
+        if project.join("conanfile.py").is_file() {
+            Ok(())
+        } else {
+            Err("Conan builds require conanfile.py; for conanfile.txt use --configure or provide a native build via --commands".into())
+        }
+    }
+
     fn release_install(
         &self,
         config: &BuildConfig,
@@ -235,4 +252,14 @@ pub(crate) fn conan_bootstrap(
         detect: environment.wrap_command(CommandSpec::new("conan").args(["profile", "detect"]))?,
         exports,
     })
+}
+
+// Conan 2 returns a JSON list of profile names (some versions wrap it).
+pub(crate) fn profile_exists(output: &str) -> Result<bool, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(output).map_err(|err| format!("invalid Conan profile list: {err}"))?;
+    let profiles = value.get("profiles").unwrap_or(&value);
+    let profiles: Vec<String> = serde_json::from_value(profiles.clone())
+        .map_err(|err| format!("invalid Conan profile list: {err}"))?;
+    Ok(profiles.iter().any(|name| name == "default"))
 }

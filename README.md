@@ -28,7 +28,7 @@ not a replacement for native build-system caching or a reproducibility proof.
 
 - Detects **Autotools, BitBake, Cargo, Conan 2, CMake, Meson, Maven, Just, Make and Lean 4 (Lake)** projects.
 - Runs optional setup/configuration, required build, optional lint and optional tests.
-- Reuses successful built-in CLI validation and installation when fingerprints match; supports `--force`, `--clean`, `--mrproper`, and `--latest`.
+- Reuses successful built-in CLI validation and installation when fingerprints match; supports `--force`, `--no-cache`, `--clean`, `--mrproper`, and `--latest`.
 - Supports release validation followed by installation for Cargo, CMake, Meson and Conan, plus staged native installation for Autotools and Make.
 - Automatically runs commands inside a Pixi workspace when detected, independently of the build system.
 - Executes build commands in existing Docker or Podman containers or temporary containers created from local images, with verified host path and UID/GID mapping.
@@ -90,7 +90,7 @@ and recursive execution. Tools may still implement their own buffering.
 Use `--erroronly` to discard subprocess stdout while streaming stderr and
 wrapper stage/status messages. This is useful for agent workflows that only
 need diagnostics; errors written to stdout by native tools are also discarded.
-Use `--force` to rerun previously validated stages when needed.
+Use `--force` to rerun previously validated stages, or `--no-cache` to run without validation fingerprinting and receipt publication.
 
 ```sh
 anyb --force --erroronly
@@ -225,13 +225,19 @@ compiler is not identifiable from its output or executable, the compiler
 is labeled `gcc_or_clang`. A missing column is null at the diagnostic level
 and zero in the location record.
 
-All filesystem discovery, symbol resolution and dependency analysis live in
-`symbol_to_source_resolver`; build-wrapper only parses compiler messages,
-passes the observed command and context, and serializes the results.
+All compiler-output parsing, severity and message extraction, source-position
+normalization, note association, compiler backtrace assembly, source inventory,
+symbol resolution and dependency analysis live in the existing
+[`symbol_to_source_resolver`](https://github.com/witold-k/symbol_to_source_resolver)
+library. Its `diagnostics::parse` API receives captured stdout/stderr and the
+observed executable, arguments and working directory. It returns stage-free
+diagnostics and never executes a compiler or build tool.
 
-The diagnostics facade selects capture policy and dispatches to the Rust/Cargo,
-C/C++ and Java parsers. Common text normalization and source-position parsing
-are shared, and the process runner remains compiler-independent. C/C++ and
+Build-wrapper owns only execution, capture policy (including Cargo JSON
+format selection), association of the returned diagnostic with its build
+stage, and reporting. The public Rust diagnostic fields, nested types and
+flat JSON schema (including `stage`) are preserved. No new dependency or
+additional subprocess is needed for parsing. C/C++ and
 Java share one lazily discovered source inventory per captured stage; Cargo
 retains its own inventory when its reported crate roots or stream evidence
 differ, so unrelated paths cannot change existing resolution results.
@@ -258,10 +264,8 @@ failures, inaccessible external recipe directories or unsupported
 dependency formats) leave dependency scope unavailable. No additional
 compiler, configure, dependency-generation, or build subprocess is run.
 For compiler messages naming unresolved symbols and GNU-style undefined
-link references, the existing source inventory and observed dependency
-paths are passed to the pinned
-[`symbol_to_source_resolver`](https://github.com/witold-k/symbol_to_source_resolver)
-library. The `symbols` array contains each queried name and absolute
+link references, the resolver uses the existing source inventory and observed
+dependency paths. The `symbols` array contains each queried name and absolute
 `candidate_files`. This is bounded, batched, syntactic lookup, not verified
 name binding or overload resolution; candidates never replace the actual
 diagnostic file and never count as dependencies. No compilation database
@@ -270,7 +274,7 @@ Live output retains its existing behavior.
 
 The JSON option is applied only to the actual subprocess, never to the
 cached pipeline commands. Cache hits do not execute or replay diagnostics;
-use `--force` when fresh diagnostics are required.
+use `--force` or `--no-cache` when fresh diagnostics are required (the native build tool may still reuse its own incremental artifacts).
 
 The default pipeline is:
 
@@ -319,6 +323,8 @@ anyb --update --install --cb    # update, then validate/install only if stale
 anyb --latest --install         # select the latest branch, then validate/install
 anyb --force --install          # run every configured stage regardless of receipt
 anyb -r --force                # force validation of every discovered project
+anyb --no-cache --install       # execute without wrapper fingerprints or a new receipt
+anyb -r --no-cache             # bypass wrapper validation caching for every project
 anyb --clean -i                # invalidate validation and remove isolated output
 ```
 
@@ -436,6 +442,18 @@ reusable. `--clean`, `--mrproper`, custom commands and configure-only runs
 invalidate the affected project's receipt. `--force` executes the pipeline and
 can replace its receipt with a new successful result. Native incremental
 compilation remains enabled; `--force` is not a full clean rebuild.
+
+Use `--no-cache` to bypass the wrapper's validation cache entirely: no receipt
+lookup, input/output fingerprinting, cache-specific dependency probes or new
+receipt publication. The selected old receipt is invalidated before the
+pipeline so that a later ordinary invocation does not reuse it, even after a
+failed uncached run. If the receipt location cannot be resolved or removed,
+the wrapper reports an invalidation warning and still runs natively.
+`--no-cache` also takes precedence over `--force` when both are supplied.
+Neither switch deletes native build artifacts or disables the native build
+tool's own caching, dependency resolution or incremental compilation.
+Container execution, custom command profiles, configure-only and test-only
+operations already bypass validation receipt reuse.
 
 ### Backend coverage
 
@@ -908,6 +926,10 @@ preparation. Recursive builds create one temporary container per project.
 The container is removed at scope exit, including ordinary startup,
 validation and build failures, along with its anonymous volumes. Named
 volumes and bind-mounted files are not removed. The image is never removed.
+If the engine cannot remove a temporary container, a warning names the
+container and the engine error (stderr in live mode, top-level `debug` in
+JSON mode, even without `--debug`). The original build/configuration result
+and exit code are preserved.
 A forced process termination (including Ctrl-C that terminates the wrapper)
 can bypass normal cleanup; list leftover containers with
 `podman ps -a --filter label=io.github.witold-k.build-wrapper=temporary`
@@ -1261,7 +1283,7 @@ build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
               [--update [REMOTE] | --latest] [--vc-system SYSTEM]
               [--cb [--mux-system SYSTEM]] [--clean | --mrproper]
               [--configure-arg ARG] [--configure -- ARGS...]
-              [--install | --test] [--force] [-i | --isolated] [-r | --recursive [DIR]]
+              [--install | --test] [--force] [--no-cache] [-i | --isolated] [-r | --recursive [DIR]]
               [--no-setup] [--recipe RECIPE] [--test-task TASK] [--json]
 build-wrapper --cb-only [--mux-system SYSTEM] [--json] [--debug]
 ```
@@ -1288,7 +1310,8 @@ build-wrapper --cb-only [--mux-system SYSTEM] [--json] [--debug]
 | `-r [DIR]`, `--recursive [DIR]` | Discover and build projects sequentially |
 | `--install` | Validate and install on success (Autotools, Cargo, CMake, Meson, Conan, Make) |
 | `--test` | Run only the test command, even after a cached success |
-| `--force` | Bypass the validation receipt and execute the full requested pipeline |
+| `--force` | Bypass the existing validation receipt, execute the requested pipeline and refresh the receipt if possible |
+| `--no-cache` | Execute without validation fingerprints or receipt publication; invalidate the previous selected receipt (best effort) |
 | `--clean` | Remove the selected output directory and run native clean without building |
 | `--mrproper` | Destructively clean outputs and reset the entire Git source tree including submodules |
 | `--recipe RECIPE` | BitBake recipe or image (repeatable) |
@@ -1407,20 +1430,21 @@ Explicit CLI maintenance operations:
 | `cli/plan.rs` / `cli/pipeline.rs` / `cli/cache_control.rs` / `cli/report.rs` | Common single-project/recursive preparation, cached execution and console/JSON reports |
 | `bs/project.rs` / `bs/install.rs` / `bs/backends/conan.rs` | Project and target discovery, release planning and Conan preparation |
 | `bs/build_system.rs` / `bs/backends/mod.rs` | Stable public facade, detection precedence and common backend interface |
-| `bs/backends/{autotools,bitbake,cargo,cmake,conan,just,lake,make,maven,meson}.rs` | Backend-specific detection, commands, target directories, installation and clean policy |
+| `bs/backends/{autotools,bitbake,cargo,cmake,conan,just,lake,make,maven,meson}.rs` | Backend-specific detection, commands, standalone tests, preparation, output directories, installation and clean policy |
 | `bs/environment/mod.rs` / `bs/environment/pixi.rs` / `bs/command.rs` | Native/Pixi/Docker/Podman environment selection and wrapping, independent of build-system profiles |
 | `bs/environment/container.rs` | Shared thin Docker/Podman adapter for existing or temporary local containers, mount and identity validation |
 | `bs/environment/pixi_relocation.rs` / `bs/backends/meson_relocation.rs` | Guarded recovery of relocated Pixi prefixes and Meson build directories |
 | `bs/blt.rs` | Deterministic, uncached library pipeline; shared stage inventory used by execution and receipt validation, fail-fast execution |
-| `bs/cache/mod.rs` | CLI validation cache lifecycle, lookup and saving successful receipts |
+| `bs/cache/mod.rs` | CLI validation cache lifecycle, lookup, native bootstrap baseline policy and saving successful receipts |
 | `bs/cache/receipt.rs` | Receipt schema, executable identity, per-project locking, atomic persistence and invalidation |
 | `bs/cache/fingerprint.rs` / `bs/cache/environment.rs` | Input fingerprints, diagnostic differences, effective environment and toolchain probes |
 | `bs/cache/inventory.rs` / `bs/cache/outputs.rs` / `bs/cache/installation.rs` | Filesystem traversal, output and dependency snapshots, installed artifact evidence |
-| `bs/cache/backends/` | Native backend-specific cache evidence (Cargo, Conan, BitBake and Make) |
+| `bs/cache/backends/` | Native backend-specific cache evidence (Cargo, Conan, BitBake and Make); native configuration/source evidence stays with its backend |
 | `bs/hash.rs` | Bounded sampled file fingerprints and SHA-256 aggregation |
 | `process.rs` / `result.rs` | Shell-free execution, live/captured output and stage/result types |
-| `diagnostics/mod.rs` / `diagnostics/model.rs` | Compiler-independent capture and collection facade, stable report schema |
-| `diagnostics/{cargo,cpp,java,text}.rs` / `diagnostics/enrichment.rs` | Compiler-output parsing and shared, lazy resolver integration; no build or semantic analysis |
+| `diagnostics/mod.rs` / `diagnostics/cargo_capture.rs` | Capture selection and Cargo JSON execution-copy policy; delegates all parsing to the resolver |
+| `diagnostics/model.rs` | Compatibility adapter: re-exports resolver types and adds the build stage to each flat diagnostic record |
+| `symbol_to_source_resolver::diagnostics` (existing dependency) | Native compiler parsing, message association, backtraces, source inventory and enrichment; no process execution |
 | `progress.rs` | Shared default progress formatting and monotonic clock (also available at the legacy `cli::progress` path); CLI chooses console/JSON reporting |
 | `cli/vc/vc_system.rs` / `cli/vc/git_latest.rs` | Optional CLI convenience: native VC updates and Git remote branch selection |
 | `bs/clean.rs` | Guarded build-output removal and native clean |
@@ -1432,7 +1456,11 @@ CLI state, so aiagents and other API consumers decide whether to reuse results.
 Single-project and recursive CLI builds use the same preparation implementation,
 while retaining their respective option restrictions, native profile resolution
 and reporting order. The runner and validation receipts share the ordered
-stage inventory rather than maintaining independent stage lists.
+stage inventory rather than maintaining independent stage lists. Native
+preparation and standalone test selection belong to the backend, not the
+CLI orchestration. Build and maintenance use the shared target-selection
+policy (including Conan's default release output and the BitBake output
+directory); explicit clean safety remains stricter than build-target selection.
 
 The native backend implementations are grouped under `bs/backends/`.
 Execution environment adapters live separately under `bs/environment/`;
@@ -1665,7 +1693,7 @@ build-wrapper --recursive /path/to/projects
 build-wrapper -r . --json
 ```
 
-Recursive mode discovers buildable directories (including the root) before execution, using the normal detection precedence. Projects run sequentially in sorted path order with their own resolved default target directories. Directory symlinks and subdirectories named `.git`, `.lake`, `.pixi`, `target`, `build`, `node_modules`, and `.build-wrapper-cache` are skipped. Failed projects do not prevent subsequent builds. Exit codes: 0 all successful, 1 any failed, 2 discovery/configuration error (including no projects). JSON mode emits a single aggregate object. Recursive mode supports setup and environment options, `--force`, `--erroronly`, `--debug` and JSON, but not single-project overrides or configure-only mode.
+Recursive mode discovers buildable directories (including the root) before execution, using the normal detection precedence. Projects run sequentially in sorted path order with their own resolved default target directories. Directory symlinks and subdirectories named `.git`, `.lake`, `.pixi`, `target`, `build`, `node_modules`, and `.build-wrapper-cache` are skipped. Failed projects do not prevent subsequent builds. Exit codes: 0 all successful, 1 any failed, 2 discovery/configuration error (including no projects). JSON mode emits a single aggregate object. Recursive mode supports setup and environment options, `--force`, `--no-cache`, `--erroronly`, `--debug` and JSON, but not single-project overrides or configure-only mode.
 
 ## Isolated build directories
 

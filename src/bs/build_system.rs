@@ -62,7 +62,7 @@ impl BuildSystem {
     }
 
     /// One dispatch point; concrete backend commands and policy live in bs/backends/.
-    pub(super) fn backend(self) -> &'static dyn Backend {
+    pub(crate) fn backend(self) -> &'static dyn Backend {
         match self {
             Self::Autotools => &autotools::Autotools,
             Self::Bitbake => &bitbake::Bitbake,
@@ -122,6 +122,41 @@ impl BuildSystem {
     ) -> Result<PathBuf, String> {
         self.backend()
             .resolve_default_target_dir(project, environment)
+    }
+
+    /// The profiles that can reliably redirect native outputs.
+    pub(crate) fn supports_isolation(self) -> bool {
+        matches!(self, Self::Cargo | Self::Cmake | Self::Meson | Self::Autotools)
+    }
+
+    /// Cleaning explicit locations is stricter than accepting a cache target.
+    pub(crate) fn supports_explicit_clean_target(self) -> bool {
+        self.supports_isolation() || self == Self::Conan
+    }
+
+    pub(crate) fn validate_build_target(self, explicit: bool) -> Result<(), String> {
+        if explicit && self == Self::Bitbake {
+            Err("BitBake uses its initialized build directory; use --project instead of --target".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn release_target(self, target: PathBuf, explicit: bool, install: bool) -> PathBuf {
+        if install && !explicit && self == Self::Conan {
+            target.join("install-release")
+        } else {
+            target
+        }
+    }
+
+    /// Actual output location, not the command cwd (BitBake uses both).
+    pub(crate) fn effective_output(self, project: &Path, target: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        if self == Self::Bitbake {
+            bitbake::output_dir(project)
+        } else {
+            Ok(project.join(target))
+        }
     }
 
     /// Marker indicating that configuration has completed.

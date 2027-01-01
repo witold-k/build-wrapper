@@ -1,35 +1,48 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-//! BitBake output path resolution.
+//! Literal layer and output exclusion evidence for BitBake.
 
 use super::super::Fallible;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub(crate) fn bitbake_output(project: &Path) -> Fallible<PathBuf> {
-    for name in ["conf/local.conf", "conf/bitbake.conf"] {
-        let path = project.join(name);
-        if !path.is_file() {
-            continue;
-        }
-        for line in fs::read_to_string(path)?.lines().rev() {
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            let key = key.trim().trim_end_matches(['?', ':', '+', '.']).trim();
-            if key != "TMPDIR" {
-                continue;
+pub(in crate::bs::cache) fn source_roots(project: &Path, roots: &mut BTreeSet<PathBuf>, excluded: &mut Vec<PathBuf>) -> Fallible<()> {
+    // Layer paths are provided by the initialized configuration. The
+    // usual build caches are output, not source.
+    for path in [
+        "cache",
+        "sstate-cache",
+        "downloads",
+        "bitbake.sock",
+        "bitbake.lock",
+        "bitbake-cookerdaemon.log",
+        "bitbake-server.log",
+    ] {
+        excluded.push(project.join(path));
+    }
+    let text = fs::read_to_string(project.join("conf/bblayers.conf"))?;
+    // Resolve simple literal layer paths; dynamic expressions are
+    // not reliably enumerable without running BitBake itself.
+    for part in text.split_whitespace() {
+        let value = part.trim_matches(|c| matches!(c, '"' | '\'' | '\\'));
+        if value.starts_with('/') || value.starts_with("../") || value.starts_with("./") {
+            let path = project.join(value);
+            if !path.is_dir() {
+                return Err("unresolved literal BitBake layer path".into());
             }
-            let value = value
-                .trim()
-                .trim_matches('"')
-                .replace("${TOPDIR}", &project.to_string_lossy());
-            if value.is_empty() || value.contains("${") || value.contains('"') {
-                return Err("dynamic BitBake TMPDIR cannot be fingerprinted".into());
+            roots.insert(path.canonicalize()?);
+        } else if value.contains("${") && !value.contains("${TOPDIR}") {
+            return Err("dynamic BitBake layer path".into());
+        } else if value.starts_with("${TOPDIR}") {
+            let path = value.replace("${TOPDIR}", &project.to_string_lossy());
+            if Path::new(&path).is_dir() {
+                roots.insert(PathBuf::from(path).canonicalize()?);
+            } else {
+                return Err("unresolved BitBake layer".into());
             }
-            return Ok(project.join(value));
         }
     }
-    Ok(project.join("tmp"))
+    Ok(())
 }

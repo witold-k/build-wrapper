@@ -22,5 +22,6 @@ fn help_displays_the_crate_version_without_running_the_pipeline() {
         assert!(stdout.contains("License: Apache-2.0"));
         assert!(stdout.contains("USAGE:"));
         assert!(stdout.contains("--install"));
+        assert!(stdout.contains("--no-cache"));
     }
 }

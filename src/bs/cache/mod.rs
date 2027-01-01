@@ -13,7 +13,6 @@ mod receipt;
 
 pub use receipt::{invalidate, invalidate_target};
 
-pub(crate) use self::backends::bitbake::bitbake_output;
 use self::backends::make::make_ignored_files;
 use self::environment::probe;
 use self::fingerprint::InputDetails;
@@ -60,6 +59,24 @@ impl CacheDiagnostics<'_> {
     }
 }
 
+/// Bootstrap stages may materialize files/settings before a stable baseline.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputBaseline {
+    Immediate,
+    ConanBootstrap,
+    AutotoolsBootstrap,
+}
+
+impl InputBaseline {
+    pub(crate) fn ready(self, stage: Stage) -> bool {
+        match self {
+            Self::Immediate => false,
+            Self::ConanBootstrap => !matches!(stage, Stage::ProfileCheck | Stage::ProfileDetect),
+            Self::AutotoolsBootstrap => stage != Stage::Prepare,
+        }
+    }
+}
+
 pub struct ValidationCache<'a> {
     runner: &'a BltRunner,
     system: BuildSystem,
@@ -85,11 +102,7 @@ impl<'a> ValidationCache<'a> {
         if environment.is_container() {
             return Err("validation receipts are not supported for container environments".into());
         }
-        let target = if system == BuildSystem::Bitbake {
-            bitbake_output(&runner.project_dir)?
-        } else {
-            runner.project_dir.join(target)
-        };
+        let target = system.effective_output(&runner.project_dir, target)?;
         let target = normalize_output(&target)?;
         remove_legacy_cache(&runner.project_dir)?;
         let (state, lock) = open_cache(&runner.project_dir, &target)?;
@@ -234,21 +247,11 @@ impl<'a> ValidationCache<'a> {
             stages: receipt
                 .stages
                 .into_iter()
-                .map(|(stage, status)| StageResult {
-                    stage,
-                    status: if status == StageStatus::Succeeded {
-                        StageStatus::UpToDate
-                    } else {
-                        StageStatus::Skipped
-                    },
-                    command: None,
-                    exit_code: None,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    diagnostics: Vec::new(),
-                    duration_ms: 0,
-                    error: None,
-                })
+                .map(|(stage, status)| StageResult::empty(stage, if status == StageStatus::Succeeded {
+                    StageStatus::UpToDate
+                } else {
+                    StageStatus::Skipped
+                }))
                 .collect(),
         })
     }
@@ -256,13 +259,35 @@ impl<'a> ValidationCache<'a> {
         self.inputs().map(|(input, _)| input)
     }
 
-    /// Profile detection and Conan's local configuration initialization are
-    /// preparation, not compilation. Materialize them before the baseline.
-    pub(crate) fn input_after_conan_bootstrap(&self) -> Fallible<String> {
-        probe(self.environment, &self.runner.project_dir, "conan",
-              &["remote", "list", "--format=json"])?;
+    pub(crate) fn input_baseline(&self) -> InputBaseline {
+        if self.runner.profile_check.is_some()
+            && (self.system == BuildSystem::Conan || self.runner.prepare.is_some())
+        {
+            InputBaseline::ConanBootstrap
+        } else if self.system == BuildSystem::Autotools && self.runner.prepare.is_some() {
+            InputBaseline::AutotoolsBootstrap
+        } else {
+            InputBaseline::Immediate
+        }
+    }
+
+    /// Take the authoritative baseline after native bootstrap and before the
+    /// first subsequent enabled command. Conan can lazily initialize remotes.
+    pub(crate) fn input_after_bootstrap(&self, baseline: InputBaseline) -> Fallible<String> {
+        if self.diagnostics.enabled {
+            let name = match baseline {
+                InputBaseline::ConanBootstrap => "Conan",
+                InputBaseline::AutotoolsBootstrap => "Autotools",
+                InputBaseline::Immediate => unreachable!("immediate baseline is not deferred"),
+            };
+            self.diagnostics.emit(format_args!("Cache: Fingerprinting build inputs after {name} bootstrap"));
+        }
+        if baseline == InputBaseline::ConanBootstrap {
+            probe(self.environment, &self.runner.project_dir, "conan", &["remote", "list", "--format=json"])?;
+        }
         self.input_before()
     }
+
     pub fn save(&self, before: Option<&str>, report: &RunReport) -> Fallible<()> {
         if !report.succeeded() {
             return Ok(());

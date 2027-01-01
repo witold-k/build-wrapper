@@ -42,6 +42,10 @@ impl Backend for Cmake {
         Some(target.join("CMakeCache.txt"))
     }
 
+    fn standalone_test(&self, _config: &BuildConfig, test: Option<CommandSpec>) -> Result<Option<CommandSpec>, String> {
+        Ok(test.map(require_tests))
+    }
+
     fn release_install(
         &self,
         _config: &BuildConfig,
@@ -85,4 +89,10 @@ impl Backend for Cmake {
     fn clean_needs_configured_dir(&self) -> bool {
         true
     }
+}
+
+/// For explicit test-only requests, no tests is an error.
+pub(super) fn require_tests(mut command: CommandSpec) -> CommandSpec {
+    command.args.push("--no-tests=error".into());
+    command
 }

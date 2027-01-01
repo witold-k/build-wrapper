@@ -63,6 +63,9 @@ if a == ["start", "--", ID]:
     print(ID)
     sys.exit(0)
 if a == ["rm", "--force", "--volumes", "--", ID]:
+    if os.environ.get("FAIL_REMOVE") == "1":
+        print("simulated remove failure", file=sys.stderr)
+        sys.exit(125)
     print(ID)
     sys.exit(0)
 if a in (["container", "inspect", "builder"], ["container", "inspect", ID]):
@@ -485,4 +488,32 @@ fn image_options_cannot_override_lifecycle_or_existing_container() {
     let output = f.command("docker").args(["-i,v", "/tmp:/tmp"]).output().unwrap();
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(!f.root.join("calls").exists());
+}
+
+#[test]
+fn image_cleanup_failure_is_reported_without_replacing_build_result() {
+    for build_fails in [false, true] {
+        let f = Fixture::new();
+        if build_fails {
+            f.file("Makefile", "all:\n\t@false\n");
+        }
+        let output = f.image_command("podman").env("FAIL_REMOVE", "1").output().unwrap();
+        assert_eq!(output.status.code(), Some(if build_fails { 1 } else { 0 }), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let debug = json["debug"].as_str().unwrap();
+        assert!(debug.contains("cannot remove temporary container"), "{debug}");
+        assert!(debug.contains(ID), "{debug}");
+        assert!(debug.contains("simulated remove failure"), "{debug}");
+        let report: RunReport = serde_json::from_value(json).unwrap();
+        assert_eq!(report.succeeded(), !build_fails);
+        assert_eq!(f.calls().last().unwrap(), &["rm", "--force", "--volumes", "--", ID]);
+    }
+    let f = Fixture::new();
+    let output = f.image_command("podman")
+        .env("FAIL_REMOVE", "1").env("FAIL_START", "1").output().unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(json["debug"].as_str().unwrap().contains("simulated remove failure"), "{json}");
 }
