@@ -1,8 +1,29 @@
 # build-wrapper
 
-A deterministic **configure → build → lint → test** framework for Rust projects and other build systems, extracted from [aiagents](https://github.com/witold-k/aiagents).
+A deterministic **configure → build → lint → test** wrapper around existing build systems, extracted from [aiagents](https://github.com/witold-k/aiagents).
 
 `build-wrapper` provides both a **command-line executable** and a **Rust library**. It runs build tools, captures diagnostics and returns structured results. It does **not** depend on an LLM or attempt to repair source code.
+
+## Design principles
+
+**build-wrapper is not a build system.** It provides a common orchestration
+interface for existing native build tools without replacing their build
+definitions, dependency graphs, schedulers, compiler invocations or caches.
+Build-system-specific semantics and capabilities remain the responsibility of
+the underlying tools: the wrapper delegates to them rather than reimplementing
+them.
+
+Execution environments are a separate concern. Pixi is supported today;
+Docker and Podman are planned as additional execution environments, not as
+new build systems. The selected native build tool remains responsible for
+the actual build, regardless of where it runs.
+
+Deterministic orchestration does not imply reproducible or hermetic builds.
+Reproducibility, dependency isolation, caching and artifact correctness depend
+on the selected build system, project configuration, toolchain and execution
+environment. The wrapper does not add guarantees that these components
+do not provide. Its own validation receipt is a local freshness optimization,
+not a replacement for native build-system caching or a reproducibility proof.
 
 ## Features
 
@@ -1099,9 +1120,18 @@ convenience workflows:
   integration for `--cb` and `--cb-only`.
 
 Both are thin CLI convenience layers, not build-system backends or
-prerequisites for using `BltRunner`. They delegate to native tools rather
-than implementing version control or terminal multiplexing themselves.
-Native commands are passed as executable plus argument vectors.
+prerequisites for using `BltRunner`. They deliberately use only a small
+subset of the installed version-control and multiplexer tools' command-line
+interfaces (for example Git and tmux). The native executables remain
+responsible for repository operations, terminal state and pane capture.
+
+These adapters are implemented locally rather than importing or linking
+dedicated version-control or terminal-multiplexer libraries. Their limited
+scope does not justify the extra dependency surface, compilation and API
+compatibility risks, or binary footprint of such libraries. Keeping the
+adapters small and using native commands is an explicit design decision,
+not an incomplete attempt to implement these systems. Native commands are
+passed as executable plus argument vectors.
 
 ```text
 CLI / recursive discovery                      cli/mod.rs
@@ -1343,6 +1373,7 @@ end-to-end suite is not a substitute for the smaller, dependency-free tests in
 ## Security and limitations
 
 - Running a build may execute arbitrary code from the target project. **This tool is not a sandbox.**
+- Build reproducibility and hermeticity are properties of the underlying build tools, project configuration and environment; the wrapper does not guarantee them.
 - JSON mode and the default library API capture output; normal CLI mode streams it directly.
 - There is currently no command timeout or automatic retry.
 - Automatic configuration checks for setup markers; it does not independently compare configuration options or file timestamps.
