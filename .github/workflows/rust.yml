@@ -23,9 +23,13 @@ jobs:
           python-version: "3.12"
       - name: Install Conan 2, Meson and Ninja
         run: python -m pip install "conan>=2,<3" "meson>=1.4" ninja
+      - name: Install Yosys for HDL diagnostics tests
+        run: sudo apt-get update && sudo apt-get install -y yosys
       - name: Build all targets
         run: cargo build --all-targets
       - name: Tests
+        env:
+          YOSYS_E2E_REQUIRED: "1"
         run: cargo test --all-targets
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings

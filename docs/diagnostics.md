@@ -120,6 +120,38 @@ compiler is not identifiable from its output or executable, the compiler
 is labeled `gcc_or_clang`. A missing column is null at the diagnostic level
 and zero in the location record.
 
+### Verilog/SystemVerilog (Yosys)
+
+Yosys errors and warnings use the same diagnostic schema
+(`language: "system_verilog"`, `compiler: "yosys"`). This includes native
+`file.sv:line: ERROR: ...` output, embedded `at file.sv:line` positions,
+and source-located messages with explicit columns. HDL extensions
+`.sv`, `.svh`, `.v` and `.vh` are recognized. Related source-located notes
+are retained in `children` and `backtrace`. Unlocated synthesis or hierarchy
+errors retain the message but have null file, line and column and empty
+locations. Generic unlocated messages are attributed to Yosys only when the
+command or captured log identifies it; quiet, mixed build-tool output may
+omit that evidence. HDL semantic symbol/dependency lookup is not performed.
+
+For a standalone Yosys workflow use the existing custom command profile
+(`commands.json`):
+
+```json
+{
+  "build": {
+    "program": "yosys",
+    "args": ["-p", "read_verilog -sv rtl/top.sv; hierarchy -check -top top; synth"]
+  }
+}
+```
+
+```sh
+build-wrapper --commands commands.json --json --erroronly --no-cache
+```
+
+Yosys remains responsible for reading, elaborating and synthesizing the design.
+No new backend, compiler flags or runtime dependency are added.
+
 All compiler-output parsing, severity and message extraction, source-position
 normalization, note association, compiler backtrace assembly, source inventory,
 symbol resolution and dependency analysis live in the existing
@@ -131,8 +163,8 @@ diagnostics and never executes a compiler or build tool.
 Build-wrapper owns only execution, capture policy (including Cargo JSON
 format selection), association of the returned diagnostic with its build
 stage, and reporting. The public Rust diagnostic fields, nested types and
-flat JSON schema (including `stage`) are preserved. The resolver is pinned with `default-features = false` so its optional Cargo and Maven project discovery dependencies are not compiled. No additional subprocess is needed for parsing. C/C++ and
-Java share one lazily discovered source inventory per captured stage; Cargo
+flat JSON schema (including `stage`) are preserved. The resolver is pinned with `default-features = false` so its optional Cargo and Maven project discovery dependencies are not compiled. No additional subprocess is needed for parsing. C/C++, Java and source-located
+Yosys diagnostics share one lazily discovered source inventory per captured stage; Cargo
 retains its own inventory when its reported crate roots or stream evidence
 differ, so unrelated paths cannot change existing resolution results.
 No inventory is discovered for quiet stages with no recognized diagnostics.
@@ -177,7 +209,7 @@ and compiler-reported locations are retained; missing candidates are not proof
 that a symbol is absent. A false or absent flag is not an exhaustive semantic
 analysis guarantee. The resolver prioritizes source discovery independently
 of generated output discovery and bounds repeated Rust module-alias expansion.
-See the [resolver architecture](https://github.com/witold-k/symbol_to_source_resolver/blob/0db299cf645fd137bcb22424e37487eea534dea1/docs/architecture.md)
+See the [resolver architecture](https://github.com/witold-k/symbol_to_source_resolver/blob/372d9db359b1dccd80afd50ceda10d95e970c592/docs/architecture.md)
 for exact limits.
 
 The JSON option is applied only to the actual subprocess, never to the

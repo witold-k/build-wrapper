@@ -123,7 +123,8 @@ A failure stops subsequent stages. Missing optional commands are reported as `sk
 
 The JSON report retains compiler messages, original locations, related notes,
 ordered compiler backtraces, and available dependency and symbol evidence for
-Rust, C/C++ and Java. All parsing and source analysis are delegated to
+Rust, C/C++ and Java, with Verilog/SystemVerilog (Yosys) compiler messages
+and reported locations using the same schema. All parsing and source analysis are delegated to
 [symbol_to_source_resolver](https://github.com/witold-k/symbol_to_source_resolver).
 If an enrichment safety limit is reached, the diagnostic includes
 `enrichment_truncated: true`; the original compiler diagnostic is retained.
