@@ -215,12 +215,18 @@ fn failure_and_unsafe_targets_do_not_delete_output() {
     fs::create_dir(&outside).unwrap();
     fs::write(outside.join("keep"), "sentinel").unwrap();
     symlink(&outside, f.project.join("link")).unwrap();
+    f.file("go-module/go.mod");
+    f.file("go-module/main.go");
+    f.file("go-workspace/go.work");
+    f.file("go-workspace/keep");
     for target in [
         Path::new("."),
         Path::new(".."),
         Path::new("src"),
         Path::new("link"),
         Path::new("link/subdir"),
+        Path::new("go-module"),
+        Path::new("go-workspace"),
         &f.root,
     ] {
         let output = f.run(&["--target", target.to_str().unwrap()]);
@@ -228,6 +234,8 @@ fn failure_and_unsafe_targets_do_not_delete_output() {
     }
     assert!(outside.join("keep").is_file());
     assert!(f.project.join("src/main.c").is_file());
+    assert!(f.project.join("go-module/main.go").is_file());
+    assert!(f.project.join("go-workspace/keep").is_file());
     assert!(f.project.join("meson.build").exists());
     assert_eq!(f.run(&["--install"]).status.code(), Some(2));
     assert_eq!(f.run(&["--recursive"]).status.code(), Some(2));

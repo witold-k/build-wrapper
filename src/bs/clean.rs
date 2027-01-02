@@ -122,6 +122,8 @@ fn validate_target_inner(
             ".bzr",
             ".pijul",
             "Cargo.toml",
+            "go.mod",
+            "go.work",
             "CMakeLists.txt",
             "meson.build",
             "conanfile.py",
