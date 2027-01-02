@@ -25,7 +25,7 @@ A hit reports `Nothing to do.` in live mode and the previously executed stages
 as `"up_to_date"` in JSON. Optional stages that were skipped remain skipped; a
 cache hit does not replay old stdout/stderr. Version-control operations still
 run every time they are requested. Configure-only operations and explicitly
-forced setup (`--setup always`) always execute.
+forced setup (`--setup always`) always execute. Go always uses its native build, module and test caches; it neither reads nor publishes wrapper validation receipts because native output placement and external workspace/module inputs are not represented by these receipts.
 
 ### What the receipt verifies
 
@@ -124,7 +124,7 @@ Meson) to avoid shared-output invalidations.
 Use `--debug` to display cache diagnostics (including hit/miss and phase timings).
 Without it, a cache hit reports a single `Nothing to do.` line after detection
 and any requested version-control operations.
-Debug diagnostics go to stderr in live mode and to the top-level `debug` field with `--json`. On a Conan
+Debug diagnostics go to stderr in live mode and to the top-level `debug` field with a structured report format. On a Conan
 cache miss the profile and local remote configuration are initialized before
 fingerprinting the inputs to recipe export, setup, build and test. Genuine
 changes during execution still prevent saving the receipt; `--debug` identifies

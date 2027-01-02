@@ -605,6 +605,12 @@ fn actual_yosys_system_verilog_errors_through_cli() {
     assert!(d.message.contains("syntax error"), "{d:?}");
 
     f.file("rtl/valid.sv", "module valid; endmodule\n");
+    let successful = f.run(CommandSpec::new("yosys").args([
+        "-Q", "-p", "read_verilog -sv rtl/valid.sv; hierarchy -check -top valid; synth",
+    ]));
+    assert!(successful.succeeded(), "{successful:?}");
+    assert!(successful.stages.iter().flat_map(|stage| &stage.diagnostics).all(|d| d.severity != "error"));
+
     let report = f.run_cli(CommandSpec::new("yosys").args([
         "-Q", "-q", "-p", "read_verilog -sv rtl/valid.sv; hierarchy -check -top absent",
     ]));

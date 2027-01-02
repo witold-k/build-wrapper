@@ -52,6 +52,9 @@ successful builds and diagnostics from deliberately broken source files.
 | Autotools / Make | `make`, `cc`, `autoreconf`, `autoconf`, `automake`, `m4` |
 | C++ / CMake | `cmake`, `ninja`, `c++`, `ctest` |
 | C++ / Meson | `meson`, `ninja`, `c++` |
+| Go | `go` (native module build, vet, test, install, clean) |
+| Verilog/SystemVerilog | `yosys` (synthesis and error diagnostics) |
+| Report formats | Python 3, Lua 5.4 and Java 21 (XML parser) |
 | Java / Maven | `mvn`, `java`, `javac` |
 | Lean 4 / Lake | `lake`, `lean` |
 | BitBake (standalone) | `bitbake` |
@@ -65,10 +68,12 @@ failing annotation processor to verify real compiler-stack frames. Fixture
 tests also cover Clang-style notes, unresolved filenames, distinct
 instantiation chains, legacy JSON compatibility and exclusion of runtime
 exceptions. The real-tool tests skip unavailable compilers unless
-`BUILD_WRAPPER_E2E_REQUIRED=1` is set.
+`BUILD_WRAPPER_E2E_REQUIRED=1` is set. CI also sets `GO_E2E_REQUIRED=1`, `YOSYS_E2E_REQUIRED=1` and `REPORT_FORMAT_E2E_REQUIRED=1` to require the real Go, Yosys, Lua and Java XML checks. These tools are test dependencies, not runtime dependencies of the wrapper.
 
 ```sh
 cargo test --test compiler_backtrace -- --nocapture
+cargo test --test go_e2e -- --nocapture
+cargo test --test report_formats -- --nocapture
 ```
 
 Run all integration tests or select one build system:

@@ -146,6 +146,7 @@ pub(super) fn tool_fingerprint(
         BuildSystem::Autotools => &["sh", "make", "autoreconf", "autoconf", "automake", "aclocal", "libtoolize", "m4", "cc", "c++", "ld", "pkg-config"],
         BuildSystem::Just => &["just", "make", "cc", "c++", "rustc", "cargo", "python3"],
         BuildSystem::Lake => &["lake", "lean", "cc", "ld"],
+        BuildSystem::Go => &["go"],
         BuildSystem::Bitbake => &["bitbake", "bitbake-layers", "python3"],
     };
     for program in programs {

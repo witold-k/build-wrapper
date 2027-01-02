@@ -4,6 +4,49 @@
 
 ## Structured compiler diagnostics
 
+Choose one of `--json`, `--lua` or `--xml`. All three capture the same
+report (including stages, diagnostics, notes, backtraces, errors and debug
+information) and emit exactly one document on stdout, with no separate
+stderr. The native exit status is unchanged. The flags are mutually
+exclusive. Combining one with `--erroronly` suppresses child stdout fields
+but retains compiler diagnostics.
+
+```sh
+pb --json --erroronly > report.json
+pb --lua --erroronly > report.lua
+pb --xml --erroronly > report.xml
+```
+
+Lua output is a Lua 5.1+ compatible chunk returning a table, usable by
+Lua-based editors (including LuaJIT/Neovim) without a JSON decoder:
+
+```lua
+local report = assert(loadfile("report.lua"))()
+for _, stage in ipairs(report.stages or {}) do
+  for _, diagnostic in ipairs(stage.diagnostics or {}) do
+    print(diagnostic.file, diagnostic.line, diagnostic.column, diagnostic.message)
+  end
+end
+```
+
+Arrays have one-based numeric keys. JSON nulls become Lua `nil` (absent
+fields or array slots), and empty objects and arrays both become empty
+tables. Load only trusted reports, as Lua chunks are executable.
+
+XML is a UTF-8 document with root `report`, named object fields, `item`
+elements for array entries and a `type` attribute (`object`, `array`,
+`string`, `number`, `boolean`, or `null`). The XPath
+`/report/stages/item/diagnostics/item` selects individual diagnostics using
+Java's standard XML APIs. Nulls use empty elements with `type="null"`.
+Arbitrary keys that cannot be element names use `field` with a `key`
+attribute. Strings containing characters prohibited by XML 1.0 are encoded
+as UTF-8 hex with `encoding="hex-utf8"` (or `key_encoding` for keys), so
+even raw compiler output containing NUL is retained. Ordinary compiler
+messages are escaped XML text and need no special decoder.
+
+No Lua or XML runtime dependency is used by build-wrapper.
+
+
 Captured Cargo build, check, Clippy, test and rustc stages request Cargo's
 native JSON messages in the existing command, including when using Pixi,
 Docker or Podman. Standard toolchain selectors (for example
@@ -152,6 +195,19 @@ build-wrapper --commands commands.json --json --erroronly --no-cache
 Yosys remains responsible for reading, elaborating and synthesizing the design.
 No new backend, compiler flags or runtime dependency are added.
 
+### Go
+
+Go's native compiler and vet messages use `language: "go"` and
+`compiler: "go"`, including `file.go:line:column: message` and
+`go.mod`/`go.work` locations. Untagged compiler messages default to error;
+related declarations and argument-list notes appear in children and
+backtrace. Missing positions remain unknown. Native Go JSON build-output
+events, if explicitly enabled by a command, are interpreted per import path
+without treating TestEvent application output as a compiler error.
+The standard Go profile does not force any diagnostic flags. No Go symbol
+indexing, dependency reconstruction or Go subprocess is performed by the
+resolver.
+
 All compiler-output parsing, severity and message extraction, source-position
 normalization, note association, compiler backtrace assembly, source inventory,
 symbol resolution and dependency analysis live in the existing
@@ -164,7 +220,7 @@ Build-wrapper owns only execution, capture policy (including Cargo JSON
 format selection), association of the returned diagnostic with its build
 stage, and reporting. The public Rust diagnostic fields, nested types and
 flat JSON schema (including `stage`) are preserved. The resolver is pinned with `default-features = false` so its optional Cargo and Maven project discovery dependencies are not compiled. No additional subprocess is needed for parsing. C/C++, Java and source-located
-Yosys diagnostics share one lazily discovered source inventory per captured stage; Cargo
+Yosys and Go diagnostics share one lazily discovered source inventory per captured stage; Cargo
 retains its own inventory when its reported crate roots or stream evidence
 differ, so unrelated paths cannot change existing resolution results.
 No inventory is discovered for quiet stages with no recognized diagnostics.
@@ -209,9 +265,9 @@ and compiler-reported locations are retained; missing candidates are not proof
 that a symbol is absent. A false or absent flag is not an exhaustive semantic
 analysis guarantee. The resolver prioritizes source discovery independently
 of generated output discovery and bounds repeated Rust module-alias expansion.
-See the [resolver architecture](https://github.com/witold-k/symbol_to_source_resolver/blob/372d9db359b1dccd80afd50ceda10d95e970c592/docs/architecture.md)
+See the [resolver architecture](https://github.com/witold-k/symbol_to_source_resolver/blob/7b13f79e5179b768b52c91736e74592b20d92146/docs/architecture.md)
 for exact limits.
 
-The JSON option is applied only to the actual subprocess, never to the
+Cargo JSON message formatting is applied only to the actual subprocess, never to the
 cached pipeline commands. Cache hits do not execute or replay diagnostics;
 use `--force` or `--no-cache` when fresh diagnostics are required (the native build tool may still reuse its own incremental artifacts).

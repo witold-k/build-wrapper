@@ -4,12 +4,12 @@
 use super::args::Options;
 use super::pipeline::execute;
 use super::plan::prepare_recursive;
-use super::report::print_json;
+use super::report::set_report;
 use crate::bs::project::discover;
 use std::path::Path;
 
 pub(super) fn run_recursive(root: &Path, options: &Options) -> Result<bool, String> {
-    let json = options.json();
+    let json = options.structured();
     let projects = discover(root)?;
     if projects.is_empty() {
         return Err(format!("no buildable projects found in {}", root.display()));
@@ -60,7 +60,7 @@ pub(super) fn run_recursive(root: &Path, options: &Options) -> Result<bool, Stri
         }
     }
     if json {
-        print_json(&serde_json::json!({
+        set_report(&serde_json::json!({
             "projects": reports, "total": total, "failed": failed, "success": failed == 0
         }))?;
     } else {

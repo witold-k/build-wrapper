@@ -22,7 +22,7 @@ impl CachePolicy {
     pub(super) fn validation(self, target: Option<CacheTarget>, relocated: bool,
         environment: &ExecutionEnvironment, configure_only: bool) -> Option<ValidationPlan> {
         if self == Self::Disabled || environment.is_container() || configure_only { return None; }
-        target.map(|target| ValidationPlan { target, refresh: relocated || self == Self::Refresh })
+        target.filter(|target| target.system.supports_validation_cache()).map(|target| ValidationPlan { target, refresh: relocated || self == Self::Refresh })
     }
 }
 

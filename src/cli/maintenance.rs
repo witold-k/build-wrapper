@@ -22,7 +22,7 @@ pub(super) fn update_project(options: &Options) -> Result<UpdateOutcome, String>
         return Ok(UpdateOutcome::NotRequested);
     }
     let project = options.project.as_path();
-    let json = options.json();
+    let json = options.structured();
     let output_mode = options.output_mode;
     let system_name = &options.system_name;
     let vc_system_name = &options.vc_system_name;
@@ -95,7 +95,7 @@ pub(super) fn clean_project(options: &Options) -> Result<bool, String> {
     let isolated = options.isolated;
     let build_targets = &options.build_targets;
     let output_mode = options.output_mode;
-    let json = options.json();
+    let json = options.structured();
     invalidate_cache(project);
     let root = if mrproper {
         Some(git_mrproper::repository_root(project)?)

@@ -56,7 +56,7 @@ fn prepare_project(
     // Conan ProfileCheck, all of which may invoke Pixi.
     let mut relocated = recover_environment(project, &environment)?;
     if let Some(system) = discovered
-        && !options.json()
+        && !options.structured()
     {
         print_build_system(Some(system), &environment);
     }

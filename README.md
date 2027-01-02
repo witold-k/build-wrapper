@@ -26,10 +26,10 @@ not a replacement for native build-system caching or a reproducibility proof.
 
 ## Features
 
-- Detects **Autotools, BitBake, Cargo, Conan 2, CMake, Meson, Maven, Just, Make and Lean 4 (Lake)** projects.
+- Detects **Autotools, BitBake, Cargo, Conan 2, CMake, Meson, Maven, Go, Just, Make and Lean 4 (Lake)** projects.
 - Runs optional setup/configuration, required build, optional lint and optional tests.
 - Reuses successful built-in CLI validation and installation when fingerprints match; supports `--force`, `--no-cache`, `--clean`, `--mrproper`, and `--latest`.
-- Supports release validation followed by installation for Cargo, CMake, Meson and Conan, plus staged native installation for Autotools and Make.
+- Supports release validation followed by installation for Cargo, CMake, Meson and Conan, plus staged native installation for Autotools and Make and native Go installation.
 - Automatically runs commands inside a Pixi workspace when detected, independently of the build system.
 - Executes build commands in existing Docker or Podman containers or temporary containers created from local images, with verified host path and UID/GID mapping.
 - Stops at the first failed stage; records skipped and unexecuted stages.
@@ -38,7 +38,7 @@ not a replacement for native build-system caching or a reproducibility proof.
 - Supports **automatic**, **forced** and **disabled** configuration.
 - Supports **manual configure-only execution**, forwarding arguments to the underlying build system.
 - Exposes the same command profiles and execution results through the CLI and Rust API.
-- Streams child stdin/stdout/stderr directly in the normal CLI; captures output for JSON and the library API.
+- Streams child stdin/stdout/stderr directly in the normal CLI; captures output for JSON, Lua, XML and the library API.
 - Allows custom commands through JSON, including per-command environment variables.
 - Executes commands directly, without an implicit shell.
 
@@ -97,10 +97,10 @@ anyb --force --erroronly
 anyb --force --erroronly --json
 ```
 
-With `--json`, stdout contains exactly one single-line JSON document and stderr is empty.
+Select exactly one of `--json`, `--lua` or `--xml` for the same captured report. Stdout contains one document (JSON, a loadable Lua table, or typed XML) and stderr is empty.
 Configuration errors, clipboard errors and debug/progress information are
 included in that document (`error`, `clipboard_error`, `debug`).
-The structured JSON report is still emitted to stdout, but
+With `--erroronly`, the structured report is still emitted to stdout, but
 child stdout fields are empty. Internal metadata queries retain their stdout
 for parsing; structured compiler diagnostics are retained even when child stdout
 is discarded. `--cb` still copies the entire multiplexer scrollback.
@@ -109,6 +109,8 @@ Request structured output (captured stdout/stderr, no live tool output):
 
 ```sh
 build-wrapper --project . --json
+build-wrapper --project . --lua > report.lua
+build-wrapper --project . --xml > report.xml
 ```
 
 The default pipeline is:
@@ -121,9 +123,9 @@ A failure stops subsequent stages. Missing optional commands are reported as `sk
 
 ### Structured compiler diagnostics
 
-The JSON report retains compiler messages, original locations, related notes,
+The structured report retains compiler messages, original locations, related notes,
 ordered compiler backtraces, and available dependency and symbol evidence for
-Rust, C/C++ and Java, with Verilog/SystemVerilog (Yosys) compiler messages
+Rust, C/C++ and Java, with Go and Verilog/SystemVerilog (Yosys) compiler messages
 and reported locations using the same schema. All parsing and source analysis are delegated to
 [symbol_to_source_resolver](https://github.com/witold-k/symbol_to_source_resolver).
 If an enrichment safety limit is reached, the diagnostic includes
@@ -136,10 +138,10 @@ See [Compiler diagnostics](docs/diagnostics.md) for the schema, examples and lim
 | Guide | Contents |
 | --- | --- |
 | [CLI usage and configuration](docs/usage.md) | CLI reference, setup, standalone tests, custom profiles, recursive builds, isolated directories |
-| [Native build systems](docs/build-systems.md) | Detection, commands, Autotools, Make, Meson, Conan, BitBake/Yocto, Lean |
+| [Native build systems](docs/build-systems.md) | Detection, commands, Autotools, Make, Meson, Conan, BitBake/Yocto, Lean, Go |
 | [Execution environments](docs/execution-environments.md) | Pixi, Docker and Podman, image execution, same-path mounts and host identity |
 | [Validation and installation receipts](docs/validation-cache.md) | Local validation reuse, fingerprints, backend coverage, bypass and refresh |
-| [Compiler diagnostics](docs/diagnostics.md) | Structured JSON, backtraces, dependency evidence and symbol candidates |
+| [Compiler diagnostics](docs/diagnostics.md) | Structured JSON, Lua and XML, backtraces, dependency evidence and symbol candidates |
 | [Maintenance and CLI convenience workflows](docs/maintenance.md) | Clean, destructive restore, release installation, version control and clipboard |
 | [Rust library integration](docs/library.md) | Public API, command profiles and aiagents integration |
 | [Development and end-to-end testing](docs/development.md) | Build, lint, test and real-tool fixtures |

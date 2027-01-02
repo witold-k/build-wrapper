@@ -18,11 +18,12 @@ target (including workspace, environment and Cargo settings) is resolved through
 directory is removed; other outputs are left alone. After removing an isolated
 directory, pass `-i` again on the next build to recreate it.
 
-The selected output directory is removed first whenever the native clean does not
+Except for Go and BitBake, the selected output directory is removed first whenever the native clean does not
 require that directory. Native clean runs in the same execution environment as a build:
 
 | Backend | Clean action |
 | --- | --- |
+| Go | `go clean ./...` only; preserves module directory and shared caches |
 | Cargo | `cargo clean --target-dir <selected target>` |
 | CMake | `cmake --build <target> --target clean` if configured |
 | Meson | `meson compile -C <target> --clean` if configured |
@@ -42,7 +43,7 @@ output paths and paths containing `..`. Native tools and project-defined
 clean recipes can execute project code and control their own output locations.
 
 `--target` is supported for Autotools, Cargo, CMake, Meson and Conan; `-i` remains
-supported for Autotools, Cargo, CMake and Meson. `--clean` supports `--json` (one
+supported for Autotools, Cargo, CMake and Meson. `--clean` supports the structured formats `--json`, `--lua`, and `--xml` (one
 `clean` stage), Pixi/native environment selection, and `--cb`. It cannot
 be combined with `--install`, `--configure`, `--recursive`, `--update`,
 `--latest`, `--mrproper` or custom command profiles.
@@ -121,7 +122,9 @@ after successful native validation, using the settings supplied by the project
 and user rather than assuming a universal release configuration. The Makefile
 must honor `DESTDIR`; the wrapper checks that staged files exist before caching.
 
-`--install` is supported for Autotools, Cargo, CMake, Meson, Make and Conan Python recipes; it cannot be
+Go uses native `go vet ./...`, `go test ./...` and `go install ./...` without a wrapper receipt or forced release output directory.
+
+`--install` is supported for Autotools, Cargo, CMake, Meson, Make, Go and Conan Python recipes; it cannot be
 combined with `--configure`, `--recursive`, `--commands` or `--no-setup`.
 It can be combined with `--update` and `--cb`.
 
@@ -144,10 +147,10 @@ build-wrapper --cb-only                # copy only, no project required
 The captured byte count, multiplexer and successful clipboard backend are
 reported on stderr. Empty captures fail without replacing the existing clipboard.
 `--cb` can be combined with other options (including `--update`, `--recursive`,
-`--configure` or `--json`) and copies even on failure. Clipboard errors go to
+`--configure` or a structured report format) and copies even on failure. Clipboard errors go to
 stderr and preserve an existing nonzero exit code; otherwise they return exit
-code 2. JSON stdout remains a single report. `--cb-only` accepts
-`--mux-system`, `--json` and `--debug`, but not build options.
+code 2. Structured stdout remains a single report. `--cb-only` accepts
+`--mux-system`, one of `--json`, `--lua` and `--xml`, and `--debug`, but not build options.
 
 | Multiplexer | Detection | Capture command |
 | --- | --- | --- |

@@ -102,6 +102,9 @@ impl<'a> ValidationCache<'a> {
         if environment.is_container() {
             return Err("validation receipts are not supported for container environments".into());
         }
+        if !system.supports_validation_cache() {
+            return Err("validation receipts are not supported for Go; use its native cache".into());
+        }
         let target = system.effective_output(&runner.project_dir, target)?;
         let target = normalize_output(&target)?;
         remove_legacy_cache(&runner.project_dir)?;

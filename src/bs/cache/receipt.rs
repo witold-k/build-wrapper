@@ -232,6 +232,7 @@ fn invalidate_dir(project: &Path, target: &Path) -> Fallible<()> {
 
 /// Invalidate the selected output, including external or isolated targets.
 pub fn invalidate_target(project: &Path, system: BuildSystem, target: &Path) -> Fallible<()> {
+    if !system.supports_validation_cache() { return Ok(()); }
     let target = system.effective_output(project, target)?;
     invalidate_dir(project, &normalize_output(&target)?)
 }

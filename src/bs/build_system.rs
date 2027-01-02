@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use super::backends::{autotools, Backend, bitbake, cargo, cmake, conan, just, lake, make, maven, meson};
+use super::backends::{autotools, Backend, bitbake, cargo, cmake, conan, go, just, lake, make, maven, meson};
 use crate::{BuildCommands, ExecutionEnvironment};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ pub enum BuildSystem {
     Cargo,
     Conan,
     Cmake,
+    Go,
     Just,
     Lake,
     Make,
@@ -52,6 +53,7 @@ impl BuildSystem {
             "conan" => Some(Self::Conan),
             "cargo" => Some(Self::Cargo),
             "cmake" => Some(Self::Cmake),
+            "go" | "golang" => Some(Self::Go),
             "just" => Some(Self::Just),
             "lake" | "lean" => Some(Self::Lake),
             "make" => Some(Self::Make),
@@ -69,6 +71,7 @@ impl BuildSystem {
             Self::Cargo => &cargo::Cargo,
             Self::Conan => &conan::Conan,
             Self::Cmake => &cmake::Cmake,
+            Self::Go => &go::Go,
             Self::Just => &just::Just,
             Self::Lake => &lake::Lake,
             Self::Make => &make::Make,
@@ -96,7 +99,7 @@ impl BuildSystem {
         if conan::has_text_recipe(dir) {
             return Some(Self::Conan);
         }
-        [Self::Cmake, Self::Maven, Self::Autotools, Self::Just, Self::Make]
+        [Self::Cmake, Self::Maven, Self::Autotools, Self::Go, Self::Just, Self::Make]
             .into_iter()
             .find(|system| system.backend().detect(dir))
     }
@@ -129,6 +132,11 @@ impl BuildSystem {
         matches!(self, Self::Cargo | Self::Cmake | Self::Meson | Self::Autotools)
     }
 
+    /// Go's native cache and outputs are not represented by wrapper receipts.
+    pub(crate) fn supports_validation_cache(self) -> bool {
+        self != Self::Go
+    }
+
     /// Cleaning explicit locations is stricter than accepting a cache target.
     pub(crate) fn supports_explicit_clean_target(self) -> bool {
         self.supports_isolation() || self == Self::Conan
@@ -137,6 +145,8 @@ impl BuildSystem {
     pub(crate) fn validate_build_target(self, explicit: bool) -> Result<(), String> {
         if explicit && self == Self::Bitbake {
             Err("BitBake uses its initialized build directory; use --project instead of --target".into())
+        } else if explicit && self == Self::Go {
+            Err("Go manages its native cache and outputs; use --commands for custom output flags instead of --target".into())
         } else {
             Ok(())
         }

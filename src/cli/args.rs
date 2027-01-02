@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Witold Kaminski
 
 use crate::process::OutputMode;
+use super::report_format::ReportFormat;
 use crate::{BuildSystem, EnvironmentMode, SetupMode};
 use std::path::PathBuf;
 
@@ -33,7 +34,7 @@ OPTIONS:
 
     --system SYSTEM
         Override automatic build-system detection.
-        Supported: autotools, bitbake, cargo, cmake, conan, just, lake, lean, make, maven, meson.
+        Supported: autotools, bitbake, cargo, cmake, conan, go, golang, just, lake, lean, make, maven, meson.
 
     --update [REMOTE]
         Update the current working copy before setup/build/lint/test.
@@ -52,7 +53,7 @@ OPTIONS:
 
     --cb-only
         Copy the current multiplexer pane and full scrollback without building.
-        May be combined with --mux-system, --json or --debug.
+        May be combined with --mux-system, --json/--lua/--xml or --debug.
 
     --mux-system SYSTEM
         Override clipboard detection for --cb or --cb-only: tmux, zellij, rmux, psmux.
@@ -88,7 +89,8 @@ OPTIONS:
 
     --clean
         Clean the selected output directory and exit without building.
-        Can be combined with --isolated or --target.
+        Can be combined with --isolated or --target for relocatable backends.
+        Go uses native clean without deleting a target directory.
 
     --mrproper
         DESTRUCTIVE: clean build outputs and reset the entire Git repository,
@@ -132,25 +134,34 @@ OPTIONS:
 
     --install
         Validate in release mode and install on success without a separate redundant build.
-        Supported: Autotools, Cargo, CMake, Meson, Conan, Make.
+        Supported: Autotools, Cargo, CMake, Meson, Conan, Go, Make.
         Autotools/Make install into the selected build directory's stage/ via DESTDIR.
+        Go uses native go install and its own output placement and caching.
 
     --configure
         Run setup (including Conan preparation for Meson projects), without building.
         Use --configure -- ARGS... to forward additional setup arguments.
 
     --erroronly
-        Discard child stdout; keep stderr and stage status. With --json, retain the report.
+        Discard child stdout; keep stderr and stage status. With --json, --lua or --xml, retain the report.
 
     --debug
-        Show detailed validation-cache diagnostics (in the JSON debug field with --json).
+        Show detailed validation-cache diagnostics (in the structured report debug field).
 
     --json
         Emit only one JSON document, including errors and optional debug output.
         Recursive mode emits one aggregate report.
 
+    --lua
+        Emit a single loadable Lua chunk returning the same report table.
+        Mutually exclusive with --json and --xml.
+
+    --xml
+        Emit a single XML document with the same report fields.
+        Mutually exclusive with --json and --lua.
+
 RECURSIVE MODE:
-    Supports --test, --isolated, --force, --no-cache, --setup, --no-setup, --environment, --pixi-env, --container, --image, --map-source, --i,FLAG, --debug and --json.
+    Supports --test, --isolated, --force, --no-cache, --setup, --no-setup, --environment, --pixi-env, --container, --image, --map-source, --i,FLAG, --debug and --json/--lua/--xml.
     Single-project overrides and --configure are not supported.
     Skips .products, .git, .lake, .pixi, target, build, node_modules,
     .build-wrapper-cache and directory symlinks.
@@ -218,6 +229,7 @@ pub(super) struct Options {
     pub(super) clean: bool,
     pub(super) mrproper: bool,
     pub(super) output_mode: OutputMode,
+    pub(super) report_format: Option<ReportFormat>,
     pub(super) debug: bool,
     pub(super) recursive: Option<PathBuf>,
     pub(super) isolated: bool,
@@ -254,7 +266,7 @@ impl Options {
         let mut no_cache = false;
         let mut clean = false;
         let mut mrproper = false;
-        let mut json = false;
+        let mut report_format = None;
         let mut debug = false;
         let mut error_only = false;
         let mut recursive = None;
@@ -264,7 +276,7 @@ impl Options {
         while let Some(arg) = args.next() {
             if !matches!(
                 arg.as_str(),
-                "--cb-only" | "--mux-system" | "--json" | "--debug" | "--help" | "-h"
+                "--cb-only" | "--mux-system" | "--json" | "--lua" | "--xml" | "--debug" | "--help" | "-h"
             ) {
                 copy_only_conflict = true;
             }
@@ -383,7 +395,13 @@ impl Options {
                     config_args.extend(args);
                     break;
                 }
-                "--json" => json = true,
+                "--json" | "--lua" | "--xml" => {
+                    let selected = ReportFormat::from_flag(&arg).expect("recognized format");
+                    if report_format.is_some_and(|format| format != selected) {
+                        return Err("select only one report format: --json, --lua or --xml".into());
+                    }
+                    report_format = Some(selected);
+                }
                 "--debug" => debug = true,
                 "--erroronly" => error_only = true,
                 "--help" | "-h" => return Ok(None),
@@ -391,9 +409,9 @@ impl Options {
             }
         }
         if clipboard == ClipboardMode::Only && copy_only_conflict {
-            return Err("--cb-only copies without building; only --mux-system, --json and --debug can be combined with it".into());
+            return Err("--cb-only copies without building; only --mux-system, --json/--lua/--xml and --debug can be combined with it".into());
         }
-        let output_mode = OutputMode::from_flags(json, error_only);
+        let output_mode = OutputMode::from_flags(report_format.is_some(), error_only);
         force |= setup_mode == SetupMode::Always;
         if test_only
             && (configure_only || install || clean || mrproper || update.is_some() || latest
@@ -492,6 +510,7 @@ impl Options {
             clean,
             mrproper,
             output_mode,
+            report_format,
             debug,
             recursive,
             isolated,
@@ -499,7 +518,7 @@ impl Options {
         }))
     }
 
-    pub(super) fn json(&self) -> bool {
+    pub(super) fn structured(&self) -> bool {
         !self.output_mode.is_live()
     }
 
@@ -513,7 +532,7 @@ impl Options {
             || !self.build_targets.is_empty()
             || self.test_task.is_some()
         {
-            return Err("--recursive supports automatic detection, --test, --isolated, --force, --no-cache, --setup, --environment, --pixi-env, --container, --image, --map-source, --i,FLAG, --erroronly and --json only".to_owned());
+            return Err("--recursive supports automatic detection, --test, --isolated, --force, --no-cache, --setup, --environment, --pixi-env, --container, --image, --map-source, --i,FLAG, --erroronly and --json/--lua/--xml only".to_owned());
         }
         Ok(())
     }

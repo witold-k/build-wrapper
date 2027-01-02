@@ -5,7 +5,7 @@ use super::args::Options;
 use super::cache_control::{CachePolicy, invalidate_selected_cache};
 use super::plan::BuildPlan;
 use super::progress;
-use super::report::{print_json, print_stage_result};
+use super::report::{set_report, print_stage_result};
 use crate::process::OutputMode;
 use crate::{BltRunner, BuildSystem, ExecutionEnvironment, RunReport, Stage};
 use std::path::Path;
@@ -87,7 +87,7 @@ pub(super) fn run_configure(runner: &BltRunner, output_mode: OutputMode) -> Resu
     if !result.diagnostics.is_empty() {
         report["diagnostics"] = serde_json::to_value(&result.diagnostics).map_err(|err| err.to_string())?;
     }
-    print_json(&report)?;
+    set_report(&report)?;
     Ok(result.succeeded())
 }
 
