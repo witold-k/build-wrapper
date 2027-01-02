@@ -13,6 +13,7 @@ mod plan;
 pub use crate::progress;
 mod recursive;
 mod report;
+mod report_format;
 pub mod vc;
 
 use mux::mux_system::MuxSystem;
@@ -22,22 +23,21 @@ pub fn run_cli() -> i32 {
     progress::init();
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     let parsed = args::Options::parse(arguments.iter().cloned());
-    let json = match &parsed {
-        Ok(Some(options)) => options.json(),
-        _ => arguments
-            .iter()
-            .take_while(|arg| *arg != "--")
-            .any(|arg| arg == "--json"),
+    let format = match &parsed {
+        Ok(Some(options)) => options.report_format,
+        _ => arguments.iter().take_while(|arg| *arg != "--")
+            .find_map(|arg| report_format::ReportFormat::from_flag(arg)),
     };
-    if json {
+    let structured = format.is_some();
+    if structured {
         progress::begin_json();
     }
     let mut clipboard = None;
     let result = match parsed {
         Ok(Some(options)) => orchestrate::run(options, &mut clipboard),
         Ok(None) => {
-            if json {
-                report::print_json(&serde_json::json!({"help": args::usage()})).map(|_| true)
+            if structured {
+                report::set_report(&serde_json::json!({"help": args::usage()})).map(|_| true)
             } else {
                 print!("{}", args::usage());
                 Ok(true)
@@ -50,7 +50,7 @@ pub fn run_cli() -> i32 {
         Ok(true) => 0,
         Ok(false) => 1,
         Err(err) => {
-            if json {
+            if structured {
                 error = Some(err);
             } else {
                 eprintln!("{err}");
@@ -72,7 +72,7 @@ pub fn run_cli() -> i32 {
             });
         match result {
             Ok((mux, backend, bytes)) => {
-                if !json {
+                if !structured {
                     progress::emit(format_args!(
                         "Clipboard: Copied {bytes} bytes from {} via {backend}",
                         mux.capture_command().program
@@ -80,7 +80,7 @@ pub fn run_cli() -> i32 {
                 }
             }
             Err(err) => {
-                if json {
+                if structured {
                     clipboard_error = Some(err);
                 } else {
                     eprintln!("clipboard: {err}");
@@ -91,9 +91,9 @@ pub fn run_cli() -> i32 {
             }
         }
     }
-    if json {
+    if let Some(format) = format {
         let mut document =
-            report::take_json().unwrap_or_else(|| serde_json::json!({"success": code == 0}));
+            report::take_report().unwrap_or_else(|| serde_json::json!({"success": code == 0}));
         if let Some(err) = error {
             document["error"] = serde_json::Value::String(err);
             document["success"] = false.into();
@@ -106,10 +106,7 @@ pub fn run_cli() -> i32 {
         if !debug.is_empty() {
             document["debug"] = debug.into();
         }
-        println!(
-            "{}",
-            serde_json::to_string(&document).expect("JSON value serializes")
-        );
+        println!("{}", format.encode(&document));
     }
     code
 }

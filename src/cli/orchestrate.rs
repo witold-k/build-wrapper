@@ -45,7 +45,7 @@ fn run_single(options: &Options) -> Result<bool, String> {
         maintenance::UpdateOutcome::NotRequested => None,
         maintenance::UpdateOutcome::Succeeded(result) => Some(*result),
         maintenance::UpdateOutcome::Failed(report) => {
-            return report::finish(&report, options.json());
+            return report::finish(&report, options.structured());
         }
     };
     if options.clean || options.mrproper {
@@ -53,7 +53,7 @@ fn run_single(options: &Options) -> Result<bool, String> {
     }
     let plan = plan::prepare_build(options)?;
     let staged_configure = options.configure_only && plan.runner.prepare.is_some();
-    if !options.json() && (!options.configure_only || staged_configure) {
+    if !options.structured() && (!options.configure_only || staged_configure) {
         report::print_build_system(plan.system, &plan.environment);
     }
     if options.configure_only && !staged_configure {
@@ -63,5 +63,5 @@ fn run_single(options: &Options) -> Result<bool, String> {
     if let Some(result) = update_result {
         report.stages.insert(0, result);
     }
-    report::finish(&report, options.json())
+    report::finish(&report, options.structured())
 }

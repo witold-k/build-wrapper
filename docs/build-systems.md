@@ -13,13 +13,39 @@
 | Meson | `meson.build` | `meson setup` | `meson compile` | Optional `lint` target | `meson test --no-rebuild` |
 | Lean 4 (Lake) | `lakefile.lean` or `lakefile.toml` | — | `lake build` | — | — |
 | Maven | `pom.xml` | — | `mvn -DskipTests package` | — | `mvn test` |
+| Go | `go.mod` | — | `go build ./...` | `go vet ./...` | `go test ./...` |
 | Just | `Justfile` | — | `just build` | — | — |
 | Autotools | `configure`, `configure.ac`, `configure.in` | `autoreconf -fi` when needed, then out-of-tree `sh configure` | `make` | — | `make check` if declared |
 | Make | `GNUmakefile`, `makefile`, `Makefile` | — | `make` | — | `make check` or `make test` if declared |
 
-When multiple project files exist, detection prefers **BitBake → Cargo → Lake → Conan Python recipe → Meson → Conan text recipe → CMake → Maven → Autotools → Just → Make**. A `conanfile.txt` alongside `meson.build` is treated as a Meson build with an additional Conan dependency-preparation stage. Use `--system` to override this order.
+When multiple project files exist, detection prefers **BitBake → Cargo → Lake → Conan Python recipe → Meson → Conan text recipe → CMake → Maven → Autotools → Go → Just → Make**. A `conanfile.txt` alongside `meson.build` is treated as a Meson build with an additional Conan dependency-preparation stage. Use `--system` to override this order.
 
-The default output directory is `build` for Autotools, Conan, CMake, Meson and Make, and `target` for Just and Maven; Lean uses `.lake/build`. Cargo resolves its actual target directory using `cargo metadata --no-deps --format-version=1` and reads `target_directory` in Rust with serde_json. The query runs in the project directory and in the same execution environment as the build (including Pixi), honoring Cargo workspace roots, `CARGO_TARGET_DIR` and Cargo configuration. If metadata fails or is invalid the CLI reports the error instead of guessing a path. Explicit `--target DIR` and selected isolated directories take precedence and bypass the probe. Relative target overrides are resolved under the project directory. BitBake uses its initialized build directory instead.
+The default output directory is `build` for Autotools, Conan, CMake, Meson and Make, and `target` for Just and Maven; Lean uses `.lake/build`. Cargo resolves its actual target directory using `cargo metadata --no-deps --format-version=1` and reads `target_directory` in Rust with serde_json. The query runs in the project directory and in the same execution environment as the build (including Pixi), honoring Cargo workspace roots, `CARGO_TARGET_DIR` and Cargo configuration. If metadata fails or is invalid the CLI reports the error instead of guessing a path. Explicit `--target DIR` and selected isolated directories take precedence and bypass the probe. Relative target overrides are resolved under the project directory. BitBake uses its initialized build directory instead; Go uses the module root as its working/target directory and retains native output placement.
+
+## Native Go
+
+A directory containing `go.mod` is a Go module. The native toolchain owns
+module resolution, workspace semantics, build/test caches and output placement.
+
+```sh
+pb --system go
+pb --test
+pb --install
+pb --clean
+```
+
+The standard stages are `go build ./...`, `go vet ./...` and `go test ./...`.
+Installation validates with vet and tests, then runs `go install ./...` (the
+install command builds the packages itself). Command binaries go to native
+`GOBIN` or the normal Go binary directory. No separate configure command,
+forced output directory, or wrapper validation receipt is used. Go's native
+caches remain enabled. The clean operation is only `go clean ./...`; it
+does not delete the module or purge global caches. Explicit `--target` and
+`--isolated` are unsupported. For a workspace with only `go.work` at its
+root, select a module, use recursive module discovery, or provide a custom
+profile. The native tool respects the active workspace and Go environment.
+Custom commands are also suitable for different Go package selections or
+additional Go flags.
 
 ## Native Autotools and Make
 

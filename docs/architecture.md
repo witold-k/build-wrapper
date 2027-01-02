@@ -3,7 +3,7 @@
 [Back to README](../README.md)
 
 build-wrapper is a thin native-command orchestrator, not a build system.
-Cargo, CMake, Maven and the other native tools own build definitions,
+Cargo, Go, CMake, Maven and the other native tools own build definitions,
 scheduling, dependencies, incremental artifacts and reproducibility. Pixi,
 Docker and Podman select where these commands execute; they do not change
 this boundary.
@@ -28,7 +28,8 @@ flowchart TD
     PROCESS --> CAPTURE["Captured stdout / stderr"]
     CAPTURE --> RESOLVER["symbol_to_source_resolver"]
     RESOLVER --> STAGE["Stage-scoped structured diagnostics"]
-    STAGE --> REPORT["RunReport / CLI JSON"]
+    STAGE --> REPORT["RunReport"]
+    REPORT --> FORMAT["CLI JSON / Lua / XML"]
     RUNNER --> REPORT
     REPORT --> RECEIPT["Save stable successful validation receipt"]
     HIT --> REPORT
@@ -69,7 +70,7 @@ flowchart TD
 - **Disabled**: `--no-cache` takes precedence over refresh. Neither
   fingerprint lookup nor receipt publication runs. Mutating bypasses
   invalidate old receipts according to the same selection policy.
-- Custom profiles, container executions and configuration-only runs never
+- Go, custom profiles, container executions and configuration-only runs never
   publish native validation receipts. Standalone `--test` does not
   independently clear or refresh a receipt; environment relocation recovery
   can still invalidate obsolete state.
@@ -84,11 +85,13 @@ optimization and never substitutes for the underlying build system's cache.
 
 ## Diagnostics
 
+Go and Yosys provide compiler messages and reported locations through the resolver, without semantic symbol or dependency analysis.
+
 Captured execution uses a single adapter: the wrapper selects the stream
 capture mode and (where supported) adds Cargo JSON formatting to the execution
 copy, then the resolver parses severity, code, message, locations, ordered
 context frames, notes and source evidence. build-wrapper adds the stage
-identity and returns the existing flat stage JSON format. It never requests
+identity and returns the existing flat stage report. A thin CLI serializer selects JSON, Lua or XML from the same report value; the resolver remains independent of those encodings. It never requests
 additional builds for parsing or symbol lookup.
 
 Live execution stays live, and cache hits do not replay diagnostic output.
@@ -97,7 +100,7 @@ deduplicated after their notes and caret are known. Resolved symbol candidates
 are syntactic and do not replace compiler locations; dependency evidence
 remains explicitly incomplete. The optional `enrichment_truncated` flag is
 forwarded unchanged from the resolver when a safety bound omits work.
-The wrapper does not implement source discovery or indexing limits. See the [resolver architecture](https://github.com/witold-k/symbol_to_source_resolver/blob/0db299cf645fd137bcb22424e37487eea534dea1/docs/architecture.md)
+The wrapper does not implement source discovery or indexing limits. See the [resolver architecture](https://github.com/witold-k/symbol_to_source_resolver/blob/70bcd16574c5c3de6a274bf1c7aa3b6e74925984/docs/architecture.md)
 for parsing and discovery limits.
 
 ## Compatibility and development

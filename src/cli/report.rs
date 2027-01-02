@@ -5,25 +5,25 @@ use super::progress;
 use crate::{BuildSystem, ExecutionEnvironment, RunReport, StageStatus};
 use std::path::Path;
 
-// Defer the single JSON document until the CLI knows the final status
+// Defer the single structured document until the CLI knows the final status
 // (including clipboard errors). No progress text is emitted separately.
 thread_local! {
     static REPORT: std::cell::RefCell<Option<serde_json::Value>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(super) fn print_json(value: &impl serde::Serialize) -> Result<(), String> {
+pub(super) fn set_report(value: &impl serde::Serialize) -> Result<(), String> {
     let value = serde_json::to_value(value).map_err(|err| err.to_string())?;
     REPORT.with(|report| *report.borrow_mut() = Some(value));
     Ok(())
 }
 
-pub(super) fn take_json() -> Option<serde_json::Value> {
+pub(super) fn take_report() -> Option<serde_json::Value> {
     REPORT.with(|report| report.take())
 }
 
-pub(super) fn finish(report: &RunReport, json: bool) -> Result<bool, String> {
-    if json {
-        print_json(report)?;
+pub(super) fn finish(report: &RunReport, structured: bool) -> Result<bool, String> {
+    if structured {
+        set_report(report)?;
     }
     Ok(report.succeeded())
 }

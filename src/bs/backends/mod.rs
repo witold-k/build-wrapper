@@ -8,6 +8,7 @@ pub(super) mod bitbake;
 pub(super) mod cargo;
 pub(super) mod cmake;
 pub(crate) mod conan;
+pub(super) mod go;
 pub(super) mod just;
 pub(super) mod lake;
 pub(crate) mod make;

@@ -551,3 +551,75 @@ fn actual_cargo_global_options_and_toolchain_keep_structured_diagnostics() {
         assert_eq!(command.args.iter().filter(|arg| arg.as_str() == "--message-format=json").count(), 1);
     }
 }
+
+#[test]
+fn cli_yosys_system_verilog_diagnostics_use_the_existing_json_schema() {
+    let f = Fixture::new();
+    f.file("rtl/top.sv", "");
+    f.file("include/defs.svh", "");
+    f.file(
+        "yosys-output.txt",
+        "Yosys 0.46\nrtl/top.sv:7: ERROR: syntax error, unexpected TOK_ID\n\
+         include/defs.svh:4:2: note: declared here\n\
+         ERROR: Module absent not found!\n",
+    );
+    let report = f.run_cli(CommandSpec::new("sh").args(["-c", "cat yosys-output.txt >&2; exit 1"]));
+    let diagnostics = &report.first_failure().unwrap().diagnostics;
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    let d = &diagnostics[0];
+    assert_eq!(d.language, DiagnosticLanguage::SystemVerilog);
+    assert_eq!(d.compiler, "yosys");
+    assert_eq!(d.severity, "error");
+    assert_eq!(d.file, Some(f.0.join("rtl/top.sv")));
+    assert_eq!(d.line, Some(7));
+    assert_eq!(d.column, None);
+    assert_eq!(d.backtrace[0].file, Some(f.0.join("include/defs.svh")));
+    assert_eq!(d.backtrace[0].column, Some(2));
+    let json = serde_json::to_value(d).unwrap();
+    assert_eq!(json["stage"], "build");
+    assert_eq!(json["language"], "system_verilog");
+    assert_eq!(json["dependencies"]["scope"], "unavailable");
+    assert_eq!(json["column"], serde_json::Value::Null);
+    assert_eq!(diagnostics[1].file, None);
+    assert_eq!(diagnostics[1].line, None);
+    assert!(diagnostics[1].locations.is_empty());
+}
+
+#[test]
+fn actual_yosys_system_verilog_errors_through_cli() {
+    if !Command::new("yosys").arg("-V").output().is_ok_and(|o| o.status.success()) {
+        assert!(std::env::var_os("YOSYS_E2E_REQUIRED").is_none(), "yosys required");
+        eprintln!("SKIP actual SystemVerilog: yosys missing");
+        return;
+    }
+    let f = Fixture::new();
+    f.file("rtl/broken.sv", "module broken;\n  assign = ;\nendmodule\n");
+    let report = f.run_cli(CommandSpec::new("yosys").args(["-Q", "-p", "read_verilog -sv rtl/broken.sv"]));
+    let d = report.first_failure().unwrap().diagnostics.iter()
+        .find(|d| d.language == DiagnosticLanguage::SystemVerilog && d.severity == "error")
+        .expect("Yosys syntax error");
+    assert_eq!(d.compiler, "yosys");
+    assert_eq!(d.file, Some(f.0.join("rtl/broken.sv")));
+    assert_eq!(d.line, Some(2));
+    assert_eq!(d.column, None);
+    assert!(d.message.contains("syntax error"), "{d:?}");
+
+    f.file("rtl/valid.sv", "module valid; endmodule\n");
+    let successful = f.run(CommandSpec::new("yosys").args([
+        "-Q", "-p", "read_verilog -sv rtl/valid.sv; hierarchy -check -top valid; synth",
+    ]));
+    assert!(successful.succeeded(), "{successful:?}");
+    assert!(successful.stages.iter().flat_map(|stage| &stage.diagnostics).all(|d| d.severity != "error"));
+
+    let report = f.run_cli(CommandSpec::new("yosys").args([
+        "-Q", "-q", "-p", "read_verilog -sv rtl/valid.sv; hierarchy -check -top absent",
+    ]));
+    let d = report.first_failure().unwrap().diagnostics.iter()
+        .find(|d| d.language == DiagnosticLanguage::SystemVerilog && d.severity == "error")
+        .expect("Yosys hierarchy error");
+    assert!(d.message.contains("absent"), "{d:?}");
+    assert_eq!(d.file, None);
+    assert_eq!(d.line, None);
+    assert_eq!(d.column, None);
+    assert!(d.locations.is_empty());
+}

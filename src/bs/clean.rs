@@ -122,6 +122,8 @@ fn validate_target_inner(
             ".bzr",
             ".pijul",
             "Cargo.toml",
+            "go.mod",
+            "go.work",
             "CMakeLists.txt",
             "meson.build",
             "conanfile.py",
@@ -272,8 +274,9 @@ pub fn clean_with_observer(
         .canonicalize()
         .map_err(|err| format!("invalid project directory {}: {err}", project.display()))?;
     environment.validate_path(project)?;
+    // Go has no wrapper-owned target directory: use native clean only.
     // Before host deletion, confirm the selected tree is actually shared.
-    if environment.is_container() {
+    if environment.is_container() && system != BuildSystem::Go {
         if system == BuildSystem::Bitbake {
             let output = system.effective_output(project, target).map_err(|err| err.to_string())?;
             environment.validate_path(&output)?;
@@ -283,14 +286,16 @@ pub fn clean_with_observer(
     }
     crate::cache::invalidate(project)
         .map_err(|err| format!("cannot invalidate validation cache: {err}"))?;
-    let target = if system == BuildSystem::Bitbake {
+    let target = if matches!(system, BuildSystem::Bitbake | BuildSystem::Go) {
         None
     } else {
         Some(validate_target(project, target)?)
     };
     crate::cache::invalidate_target(project, system, target.as_deref().unwrap_or(project))
         .map_err(|err| format!("cannot invalidate selected validation cache: {err}"))?;
-    let command = if let Some(target) = &target {
+    let command = if system == BuildSystem::Go {
+        system.backend().clean_command(project, project, ".")?
+    } else if let Some(target) = &target {
         let t = target.to_str().ok_or("clean target is not UTF-8")?;
         system.backend().clean_command(project, target, t)?
     } else {

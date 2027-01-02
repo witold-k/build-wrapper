@@ -130,14 +130,14 @@ build-wrapper [--project DIR] [--system SYSTEM] [--target DIR]
               [--cb [--mux-system SYSTEM]] [--clean | --mrproper]
               [--configure-arg ARG] [--configure -- ARGS...]
               [--install | --test] [--force] [--no-cache] [-i | --isolated] [-r | --recursive [DIR]]
-              [--no-setup] [--recipe RECIPE] [--test-task TASK] [--json]
-build-wrapper --cb-only [--mux-system SYSTEM] [--json] [--debug]
+              [--no-setup] [--recipe RECIPE] [--test-task TASK] [--json | --lua | --xml]
+build-wrapper --cb-only [--mux-system SYSTEM] [--json | --lua | --xml] [--debug]
 ```
 
 | Option | Description |
 | --- | --- |
 | `--project DIR` | Project root; defaults to `.` |
-| `--system SYSTEM` | Select `bitbake`, `cargo`, `conan`, `cmake`, `meson`, `maven`, `just`, `make`, `lake` or `lean` |
+| `--system SYSTEM` | Select `bitbake`, `cargo`, `conan`, `cmake`, `meson`, `maven`, `go` (or `golang`), `just`, `make`, `lake` or `lean` |
 | `--update [REMOTE]` | Update the repository before build/lint/test, optionally overriding the remote |
 | `--latest` | Fetch all Git remotes, switch to the branch with the newest tip commit, then build |
 | `--cb` | Run the normal requested operation (even when used alone), then copy pane and scrollback |
@@ -151,14 +151,14 @@ build-wrapper --cb-only [--mux-system SYSTEM] [--json] [--debug]
 | `--map-source` | Verify matching source/output paths, ownership and mode, and execute as host UID/GID (Docker/Podman only) |
 | `--pixi-env NAME` | Select a named Pixi environment (requires a Pixi manifest) |
 | `--pixi-manifest FILE` | Use a specific Pixi manifest, including one outside the project tree |
-| `--target DIR` | Override the build/output directory |
+| `--target DIR` | Override the build/output directory (not supported for Go) |
 | `-i`, `--isolated` | Select a mirrored external build directory (Autotools, Cargo, CMake, Meson) |
 | `-r [DIR]`, `--recursive [DIR]` | Discover and build projects sequentially |
-| `--install` | Validate and install on success (Autotools, Cargo, CMake, Meson, Conan, Make) |
+| `--install` | Validate and install on success (Autotools, Cargo, CMake, Meson, Conan, Make, Go) |
 | `--test` | Run only the test command, even after a cached success |
 | `--force` | Bypass the existing validation receipt, execute the requested pipeline and refresh the receipt if possible |
 | `--no-cache` | Execute without validation fingerprints or receipt publication; invalidate the previous selected receipt (best effort) |
-| `--clean` | Remove the selected output directory and run native clean without building |
+| `--clean` | Remove the selected output directory and run native clean without building (Go and BitBake use native clean only) |
 | `--mrproper` | Destructively clean outputs and reset the entire Git source tree including submodules |
 | `--recipe RECIPE` | BitBake recipe or image (repeatable) |
 | `--test-task TASK` | Optional BitBake test task |
@@ -167,9 +167,11 @@ build-wrapper --cb-only [--mux-system SYSTEM] [--json] [--debug]
 | `--configure-arg ARG` | Append one setup argument; repeat as needed |
 | `--configure` | Run setup only; use `-- ARGS...` for passthrough |
 | `--commands FILE.json` | Replace the detected command profile with JSON |
-| `--debug` | Show detailed validation-cache diagnostics on stderr (in `debug` with `--json`) |
-| `--erroronly` | Suppress subprocess stdout; retain stderr, structured diagnostics and stage status (also with `--json`) |
-| `--json` | Emit exactly one machine-readable JSON document; no separate stderr output |
+| `--debug` | Show detailed validation-cache diagnostics on stderr (in `debug` in structured output) |
+| `--erroronly` | Suppress subprocess stdout; retain stderr, structured diagnostics and stage status (also in structured output) |
+| `--json` | Emit one machine-readable JSON document; no separate stderr output |
+| `--lua` | Emit the same report as a loadable Lua table |
+| `--xml` | Emit the same report as typed XML |
 | `--help`, `-h` | Display usage |
 
 Exit codes: **0** success, **1** a pipeline stage returned failure, **2** a wrapper configuration or launch error.
