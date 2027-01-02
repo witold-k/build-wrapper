@@ -511,7 +511,7 @@ fn cli_preserves_source_candidates_when_build_discovery_is_truncated() {
     let f = Fixture::new();
     f.file("src/main.cpp", "");
     f.file("src/definition.cpp", "void missing() {}");
-    f.file("compiler-output.txt", "src/main.cpp:1:15: error: 'missing' was not declared in this scope\n");
+    f.file("compiler-output.txt", &format!("make: Entering directory '{}'\nsrc/main.cpp:1:15: error: 'missing' was not declared in this scope\n", f.0.join("src").display()));
     fs::create_dir_all(f.0.join("build")).unwrap();
     for i in 0..16_385 {
         fs::File::create(f.0.join(format!("build/{i}.tmp"))).unwrap();
@@ -522,4 +522,32 @@ fn cli_preserves_source_candidates_when_build_discovery_is_truncated() {
     assert!(diagnostics[0].enrichment_truncated);
     assert_eq!(diagnostics[0].symbols[0].candidate_files, vec![f.0.join("src/definition.cpp")]);
     assert_eq!(diagnostics[0].file, Some(f.0.join("src/main.cpp")));
+}
+
+#[test]
+fn actual_cargo_global_options_and_toolchain_keep_structured_diagnostics() {
+    if !Command::new("cargo").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        assert!(std::env::var_os("BUILD_WRAPPER_E2E_REQUIRED").is_none(), "cargo required");
+        eprintln!("SKIP actual Rust: cargo missing");
+        return;
+    }
+    let f = Fixture::new();
+    f.file("Cargo.toml", "[package]\nname='capture-options'\nversion='0.1.0'\nedition='2024'\n");
+    f.file("src/lib.rs", "pub fn broken() { missing(); }\n");
+    let mut cases = vec![vec!["--color", "never", "check", "--offline"]];
+    if Command::new("cargo").args(["+stable", "--version"]).output().is_ok_and(|o| o.status.success()) {
+        cases.extend([
+            vec!["+stable", "check", "--offline"],
+            vec!["+stable", "--color=never", "check", "--offline", "--message-format=json"],
+        ]);
+    } else {
+        eprintln!("SKIP actual +stable selector: rustup stable not available");
+    }
+    for args in cases {
+        let report = f.run_cli(CommandSpec::new("cargo").args(args.iter().copied()));
+        let failed = report.first_failure().unwrap();
+        assert!(failed.diagnostics.iter().any(|d| d.code.as_deref() == Some("E0425")), "{args:?}: {failed:?}");
+        let command = failed.command.as_ref().unwrap();
+        assert_eq!(command.args.iter().filter(|arg| arg.as_str() == "--message-format=json").count(), 1);
+    }
 }

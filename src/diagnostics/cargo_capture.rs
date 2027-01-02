@@ -14,6 +14,43 @@ fn is_cargo(program: &str) -> bool {
     )
 }
 
+/// Recognize Cargo's optional rustup selector and known global options.
+/// Do not search arbitrary arguments for a subcommand: an option value or
+/// a custom command's argument can itself be named "build" or "check".
+fn subcommand_index(args: &[String], mut index: usize) -> Option<usize> {
+    if args
+        .get(index)
+        .is_some_and(|arg| arg.starts_with('+') && arg.len() > 1)
+    {
+        index += 1;
+    }
+    loop {
+        let arg = args.get(index)?.as_str();
+        match arg {
+            "build" | "b" | "check" | "c" | "clippy" | "test" | "t" | "rustc" => {
+                return Some(index);
+            }
+            "--verbose" | "--quiet" | "--locked" | "--offline" | "--frozen" => index += 1,
+            "--color" | "--config" | "-Z" | "-C" => {
+                if args.get(index + 1)? == "--" {
+                    return None;
+                }
+                index += 2;
+            }
+            _ if arg.starts_with("--color=")
+                || arg.starts_with("--config=")
+                || (arg.starts_with("-Z") || arg.starts_with("-C")) && arg.len() > 2
+                || arg.strip_prefix('-').is_some_and(|flags| {
+                    !flags.is_empty() && flags.bytes().all(|b| matches!(b, b'v' | b'q'))
+                }) =>
+            {
+                index += 1
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// Change only the execution copy, after validation-cache lookup. Cargo's
 /// install subcommand does not support this option. Never add a new command.
 pub(crate) fn json_command(command: &CommandSpec) -> Option<CommandSpec> {
@@ -22,13 +59,7 @@ pub(crate) fn json_command(command: &CommandSpec) -> Option<CommandSpec> {
     if !is_cargo(program) {
         return None;
     }
-    let subcommand = args.get(start)?;
-    if !matches!(
-        subcommand.as_str(),
-        "build" | "check" | "clippy" | "test" | "rustc"
-    ) {
-        return None;
-    }
+    let start = subcommand_index(args, start)?;
     let end = args[start..]
         .iter()
         .position(|arg| arg == "--")
@@ -80,6 +111,8 @@ mod tests {
             "dev",
             "--",
             "cargo",
+            "+stable",
+            "--color=never",
             "clippy",
             "--release",
         ]);
@@ -100,6 +133,9 @@ mod tests {
                 "--",
                 "container-id",
                 "cargo",
+                "+stable",
+                "--color",
+                "never",
                 "test",
                 "--",
                 "--nocapture",
@@ -115,11 +151,56 @@ mod tests {
             vec!["metadata", "--format-version=1"],
             vec!["build", "--message-format=human"],
             vec!["test", "--message-format", "short"],
+            vec!["+stable", "--color", "never", "install", "--path", "."],
+            vec!["--config", "check", "metadata"],
+            vec!["--color", "never", "--help", "check"],
+            vec!["+stable", "--", "check"],
+            vec!["custom", "check"],
+            vec!["+stable", "check", "--message-format=short"],
         ] {
             assert!(json_command(&CommandSpec::new("cargo").args(args)).is_none());
         }
         let explicit = CommandSpec::new("cargo").args(["check", "--message-format=json"]);
         assert_eq!(json_command(&explicit).unwrap(), explicit);
         assert!(json_command(&CommandSpec::new("other").args(["build"])).is_none());
+    }
+
+    #[test]
+    fn known_global_options_preserve_explicit_formats_and_trailing_arguments() {
+        for args in [
+            vec!["+stable", "check"],
+            vec!["--color", "never", "--offline", "check"],
+            vec!["+stable", "-vv", "--config", "build", "--locked", "c"],
+            vec![
+                "--config=net.offline=true",
+                "-C",
+                "/project",
+                "-Zunstable-options",
+                "rustc",
+            ],
+        ] {
+            let command = CommandSpec::new("cargo").args(args);
+            let mut expected = command.clone();
+            expected.args.push("--message-format=json".into());
+            assert_eq!(json_command(&command).unwrap(), expected);
+        }
+        let explicit = CommandSpec::new("cargo").args([
+            "+stable",
+            "--color",
+            "never",
+            "check",
+            "--message-format=json",
+        ]);
+        assert_eq!(json_command(&explicit).unwrap(), explicit);
+        let test = CommandSpec::new("cargo").args([
+            "+stable",
+            "--quiet",
+            "t",
+            "--",
+            "--message-format=short",
+        ]);
+        let mut expected = test.clone();
+        expected.args.insert(3, "--message-format=json".into());
+        assert_eq!(json_command(&test).unwrap(), expected);
     }
 }

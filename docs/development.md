@@ -13,6 +13,10 @@ just build
 just install   # release build and installation into Cargo's bin directory
 ```
 
+GitHub Actions runs the build, tests and Clippy on pushes to `master`,
+`fix/**`, `feature/**`, `refactor/**` and `experiment/**`, including squash
+merges and their updated dependency pins.
+
 The build and install tasks do not pull or change Git history.
 Python 3 is used by the Justfile to resolve Cargo's target directory.
 

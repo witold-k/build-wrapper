@@ -3,6 +3,8 @@ name: Rust
 on:
   push:
     branches:
+      - master
+      - fix/**
       - experiment/**
       - feature/**
       - refactor/**

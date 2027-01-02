@@ -5,7 +5,11 @@
 ## Structured compiler diagnostics
 
 Captured Cargo build, check, Clippy, test and rustc stages request Cargo's
-native JSON messages in the existing command, including when using Pixi.
+native JSON messages in the existing command, including when using Pixi,
+Docker or Podman. Standard toolchain selectors (for example
+`cargo +stable check`) and recognized Cargo global options before the
+subcommand (for example `--color never`) are preserved. Custom Cargo
+aliases and unrecognized command prefixes are not guessed.
 Live output, explicit non-JSON compiler formats and Cargo install (which
 does not support this option) remain unchanged. No additional compiler invocation is performed.
 
@@ -173,7 +177,7 @@ and compiler-reported locations are retained; missing candidates are not proof
 that a symbol is absent. A false or absent flag is not an exhaustive semantic
 analysis guarantee. The resolver prioritizes source discovery independently
 of generated output discovery and bounds repeated Rust module-alias expansion.
-See the [resolver architecture](https://github.com/witold-k/symbol_to_source_resolver/blob/c61ab8036404c668f298c718a557591943cc8221/docs/architecture.md)
+See the [resolver architecture](https://github.com/witold-k/symbol_to_source_resolver/blob/9bd71ea41b08c02883ae6267011a3ac856bde7e2/docs/architecture.md)
 for exact limits.
 
 The JSON option is applied only to the actual subprocess, never to the
