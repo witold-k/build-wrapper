@@ -97,7 +97,7 @@ deduplicated after their notes and caret are known. Resolved symbol candidates
 are syntactic and do not replace compiler locations; dependency evidence
 remains explicitly incomplete. The optional `enrichment_truncated` flag is
 forwarded unchanged from the resolver when a safety bound omits work.
-The wrapper does not implement source discovery or indexing limits. See the [resolver architecture](https://github.com/witold-k/symbol_to_source_resolver/blob/9bd71ea41b08c02883ae6267011a3ac856bde7e2/docs/architecture.md)
+The wrapper does not implement source discovery or indexing limits. See the [resolver architecture](https://github.com/witold-k/symbol_to_source_resolver/blob/0db299cf645fd137bcb22424e37487eea534dea1/docs/architecture.md)
 for parsing and discovery limits.
 
 ## Compatibility and development

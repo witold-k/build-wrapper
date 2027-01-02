@@ -177,7 +177,7 @@ and compiler-reported locations are retained; missing candidates are not proof
 that a symbol is absent. A false or absent flag is not an exhaustive semantic
 analysis guarantee. The resolver prioritizes source discovery independently
 of generated output discovery and bounds repeated Rust module-alias expansion.
-See the [resolver architecture](https://github.com/witold-k/symbol_to_source_resolver/blob/9bd71ea41b08c02883ae6267011a3ac856bde7e2/docs/architecture.md)
+See the [resolver architecture](https://github.com/witold-k/symbol_to_source_resolver/blob/0db299cf645fd137bcb22424e37487eea534dea1/docs/architecture.md)
 for exact limits.
 
 The JSON option is applied only to the actual subprocess, never to the
